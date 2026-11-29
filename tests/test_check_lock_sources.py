@@ -1600,29 +1600,40 @@ class WorkflowWiring(unittest.TestCase):
         " || (inputs.runner_size == 'large' && 'ubuntu-latest-large' || 'ubuntu-latest') }}"
     )
 
-    # The keyless jobs and each one's runs-on before keyless_runs_on. Each reads no store and
-    # no repository variable, holds no id-token permission and has no sign-in step. Each takes
-    # inputs.keyless_runs_on in the test job's form, with that runs-on as its fallback, so the
-    # default leaves it where it was. lock-sources is not one: it reads a repository variable
-    # and must stay identical to its wrapper. A change that adds or removes one updates this map.
-    KEYLESS_FALLBACK = {
-        "matrix-prep": "'ubuntu-latest'",
-        "coverage-aggregate": "'ubuntu-latest'",
-        "conformance-gate": "'ubuntu-latest'",
-    }
-    KEYLESS_SELECT = (
-        "(inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest')"
+    # The whole runs-on of matrix-prep and conformance-gate: the test job's form on
+    # keyless_runs_on, falling back to the hosted label each ran on before.
+    KEYLESS_RUNS_ON = (
+        "${{ (inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest')"
         " && (startsWith(inputs.keyless_runs_on, '[') && fromJSON(inputs.keyless_runs_on)[0]"
         " && fromJSON(inputs.keyless_runs_on) || inputs.keyless_runs_on)"
+        " || 'ubuntu-latest' }}"
     )
+    # coverage-aggregate's whole runs-on: the test job's form on test_runs_on, because the shard
+    # data records absolute paths, falling back to the hosted label it ran on before (no
+    # runner_size branch: the large hosted label has the same workspace path).
+    COVERAGE_RUNS_ON = (
+        "${{ (inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest')"
+        " && (startsWith(inputs.test_runs_on, '[') && fromJSON(inputs.test_runs_on)[0]"
+        " && fromJSON(inputs.test_runs_on) || inputs.test_runs_on)"
+        " || 'ubuntu-latest' }}"
+    )
+    # The jobs other than test whose runs-on reads an input, each with its pinned runs-on. None
+    # reads a store or a repository variable, holds an id-token permission or has a sign-in step.
+    # lock-sources is not one: it reads a repository variable and must stay identical to its
+    # wrapper. A change that adds or removes one updates this map.
+    SELECTABLE_RUNS_ON = {
+        "coverage-aggregate": COVERAGE_RUNS_ON,
+        "matrix-prep": KEYLESS_RUNS_ON,
+        "conformance-gate": KEYLESS_RUNS_ON,
+    }
 
     # A YAML anchor (and so any alias or merge key) could pull one job's mapping into another.
     ANCHOR = re.compile(r"[:-][ \t]+&[A-Za-z0-9_-]+")
 
     def test_only_the_test_and_keyless_jobs_take_their_runner_from_inputs(self) -> None:
-        """test reads test_runs_on, each keyless job reads keyless_runs_on, and no other runs-on reads
-        inputs; an input-selectable job names neither the App pair nor the store, and a job that
-        names the App pair keeps a literal runs-on."""
+        """test and coverage-aggregate read test_runs_on, matrix-prep and conformance-gate read
+        keyless_runs_on, and no other runs-on reads inputs; an input-selectable job names neither
+        the App pair nor the store, and a job that names the App pair keeps a literal runs-on."""
         pair_names = ("app_id", "app_private_key")  # compared case-insensitively
         store = "secrets"  # the job-level store of repository values
         # What a keyless job may not hold, each matched on a lower-cased line. The must-find
@@ -1640,21 +1651,23 @@ class WorkflowWiring(unittest.TestCase):
             self.assertEqual(_job_key(test_job, "runs-on"), [self.TEST_RUNS_ON])
         with self.subTest(check="no store reference in the test job"):
             self.assertEqual([l for l in test_job if re.search(r"\b" + store + r"\b", l.lower())], [])
-        with self.subTest(check="the keyless form is the test job's form"):
-            same_form = self.KEYLESS_SELECT.replace("keyless_runs_on", "test_runs_on")
-            self.assertTrue(self.TEST_RUNS_ON.startswith("${{ " + same_form + " || "))
-        for name, fallback in self.KEYLESS_FALLBACK.items():
-            with self.subTest(keyless=name):
+        with self.subTest(check="the other selectable forms are the test job's form"):
+            fallback = " || 'ubuntu-latest' }}"
+            self.assertEqual(self.COVERAGE_RUNS_ON, self.KEYLESS_RUNS_ON.replace("keyless_runs_on", "test_runs_on"))
+            self.assertTrue(self.COVERAGE_RUNS_ON.endswith(fallback))
+            self.assertTrue(self.TEST_RUNS_ON.startswith(self.COVERAGE_RUNS_ON[: -len(fallback)] + " || "))
+        for name, expected in self.SELECTABLE_RUNS_ON.items():
+            with self.subTest(selectable=name):
                 job = _job_lines(WORKFLOW, name)
                 folded_job = [l.lower() for l in job]
-                self.assertEqual(_job_key(job, "runs-on"), ["${{ " + self.KEYLESS_SELECT + " || " + fallback + " }}"])
+                self.assertEqual(_job_key(job, "runs-on"), [expected])
                 for bar, hit in keyless_bars.items():
                     self.assertEqual([l for l in folded_job if hit(l)], [], msg=bar)
         with self.subTest(check="must-find control: each keyless bar matches elsewhere in the file"):
             folded_lines = [l.lower() for l in lines]
             for bar, hit in keyless_bars.items():
                 self.assertTrue(any(hit(l) for l in folded_lines), msg=bar)
-        selectable = {"test", *self.KEYLESS_FALLBACK}
+        selectable = {"test", *self.SELECTABLE_RUNS_ON}
         pair_jobs = []
         for name in _job_names(lines):
             with self.subTest(job=name):

@@ -273,19 +273,18 @@ on:
         required: false
 
       # --- Optional: runner for the keyless jobs only ---
-      # The same value forms as test_runs_on. It moves only matrix-prep,
-      # coverage-aggregate and conformance-gate, the jobs that read no stored
-      # value and no repository variable, hold no id-token permission and sign
-      # in to no cloud or App (tests/test_check_lock_sources.py checks this). At
-      # the default (or when empty) each runs exactly as before, on its own
-      # fixed runner. lock-sources is not one of them: it reads a repository
-      # variable and stays identical to its standalone wrapper. coverage-aggregate
-      # re-reads the source at the paths the test shards recorded, so give it a
-      # runner with the same workspace path as the test job. The value comes from
-      # the caller's own repository variable; this file names no runner label
-      # other than the hosted defaults.
+      # The same value forms as test_runs_on. It moves only matrix-prep and
+      # conformance-gate, the jobs that read no stored value and no repository
+      # variable, hold no id-token permission and sign in to no cloud or App
+      # (tests/test_check_lock_sources.py checks this). At the default (or when
+      # empty) each runs exactly as before, on its own fixed runner. lock-sources
+      # is not one of them: it reads a repository variable and stays identical to
+      # its standalone wrapper. coverage-aggregate is not either: it follows
+      # test_runs_on, because the shard coverage data records absolute paths. The
+      # value comes from the caller's own repository variable; this file names no
+      # runner label other than the hosted defaults.
       keyless_runs_on:
-        description: 'Runner for the keyless jobs only (matrix-prep, coverage-aggregate, conformance-gate): one label, or a JSON list of labels (a value starting with "["); every other job keeps its fixed runner. Defaults to the hosted label ubuntu-latest, where each of these jobs keeps its own runner; an empty value means the default. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
+        description: 'Runner for the keyless jobs only (matrix-prep and conformance-gate): one label, or a JSON list of labels (a value starting with "["); no other job reads it. Defaults to the hosted label ubuntu-latest, where each of these jobs keeps its own runner; an empty value means the default. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
         type: string
         default: 'ubuntu-latest'
         required: false
@@ -2390,7 +2389,8 @@ jobs:
     # Default-off (coverage_threshold_aggregate: 0) — no existing caller breaks.
     if: ${{ !cancelled() && (needs.test.result == 'success' || needs.lock-sources.result != 'success') && (inputs.test_splits > 1 && inputs.coverage_threshold_aggregate > 0 && inputs.pytest_disable_coverage != true) }}
     needs: [test, lock-sources]
-    runs-on: ${{ (inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest') && (startsWith(inputs.keyless_runs_on, '[') && fromJSON(inputs.keyless_runs_on)[0] && fromJSON(inputs.keyless_runs_on) || inputs.keyless_runs_on) || 'ubuntu-latest' }}
+    # Follows test_runs_on, not keyless_runs_on: the shard data records absolute paths.
+    runs-on: ${{ (inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest') && (startsWith(inputs.test_runs_on, '[') && fromJSON(inputs.test_runs_on)[0] && fromJSON(inputs.test_runs_on) || inputs.test_runs_on) || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
