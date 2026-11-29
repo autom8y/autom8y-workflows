@@ -1944,16 +1944,15 @@ jobs:
       # On cache MISS only: presign the platform's S3 object (mirrors monorepo #312
       # service-build.yml) and call the caller-owned fetch script, which env-guards,
       # curls -fSL, gunzips, sha256-asserts and places
-      # $DUCKDB_EXTENSION_DIRECTORY/mysql_scanner.duckdb_extension. The step also
-      # exports MYSQL_SCANNER_SHA256 (the script's optional expected-sha override)
-      # as the selected platform's sha256, so the script refuses the other
-      # platform's bytes at fetch time; on Linux/X64 that is the script's own
-      # default (082d998e...730e31), so the amd64 fetch is unchanged.
+      # $DUCKDB_EXTENSION_DIRECTORY/mysql_scanner.duckdb_extension. The step hands
+      # the script only the URL and the directory, never a sha: the script asserts
+      # its own pin table, and the guard below asserts the selected row's sha256,
+      # so the two pins stay independent and the guard alone refuses another
+      # platform's bytes, right after this fetch.
       - name: Fetch pinned mysql_scanner on cache miss (D1 vendor-pin)
         if: hashFiles('scripts/ci_fetch_pinned_mysql_scanner.sh') != '' && steps.cache-mysql-scanner.outputs.cache-hit != 'true'
         env:
           D1_PLATFORM: ${{ steps.d1-platform.outputs.platform }}
-          D1_EXPECTED_SHA256: ${{ steps.d1-platform.outputs.sha256 }}
         run: |
           set -euo pipefail
           # The github-actions-ci-read role (assumed above via OIDC) holds s3:GetObject
@@ -1977,7 +1976,6 @@ jobs:
             exit 1
           fi
           export MYSQL_SCANNER_FETCH_URL="$FETCH_URL"
-          export MYSQL_SCANNER_SHA256="${D1_EXPECTED_SHA256:?D1: no expected sha256 selected; failing closed}"
           bash scripts/ci_fetch_pinned_mysql_scanner.sh
 
       # Cache-poison guard — runs whenever the D1 gate is on, on the cache-HIT path

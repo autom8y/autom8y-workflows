@@ -267,7 +267,6 @@ class _SandboxCase(unittest.TestCase):
             FETCH,
             {
                 "D1_PLATFORM": out["platform"],
-                "D1_EXPECTED_SHA256": out["sha256"],
                 "DUCKDB_EXTENSION_DIRECTORY": directory,
             },
         )
@@ -359,10 +358,10 @@ class D1StepWiring(unittest.TestCase):
         self.assertIn("exit 1", default)
 
     def test_later_steps_read_the_selected_row(self) -> None:
+        # The fetch step gets the platform only; the selected sha goes to the guard alone.
         self.assertEqual(_env(_step(RESOLVE)), {"D1_PLATFORM": PLATFORM_OUT})
-        for name in (FETCH, GUARD):
-            with self.subTest(step=name.strip()):
-                self.assertEqual(_env(_step(name)), {"D1_PLATFORM": PLATFORM_OUT, "D1_EXPECTED_SHA256": SHA256_OUT})
+        self.assertEqual(_env(_step(FETCH)), {"D1_PLATFORM": PLATFORM_OUT})
+        self.assertEqual(_env(_step(GUARD)), {"D1_PLATFORM": PLATFORM_OUT, "D1_EXPECTED_SHA256": SHA256_OUT})
 
     def test_cache_key_template_and_no_restore_keys(self) -> None:
         step = _step(CACHE)
@@ -389,7 +388,11 @@ class D1StepWiring(unittest.TestCase):
         mask = code.index('echo "::add-mask::$FETCH_URL"')
         export = code.index('export MYSQL_SCANNER_FETCH_URL="$FETCH_URL"')
         self.assertLess(mask, export)
-        self.assertIn('export MYSQL_SCANNER_SHA256="${D1_EXPECTED_SHA256:?', joined)
+        # The two pins stay independent: the fetch step hands the caller's script no sha,
+        # by env: or by export, so the script asserts its own table and the guard its row.
+        step_code = "\n".join(_code_lines("\n".join(_step(FETCH))))
+        self.assertNotIn("MYSQL_SCANNER_SHA256", step_code)
+        self.assertNotIn("D1_EXPECTED_SHA256", step_code)
 
     def test_the_two_pins_live_only_in_the_select_step(self) -> None:
         for name in D1_STEPS:
@@ -437,7 +440,7 @@ class D1Amd64Unchanged(_SandboxCase):
         self.assertEqual(got["object"], TODAY_OBJECT)
         self.assertEqual(got["aws_argv"], f"s3 presign {TODAY_OBJECT} --expires-in 1800")
         self.assertEqual(got["expected"], TODAY_EXPECTED)
-        self.assertEqual(got["script_sha256"], AMD64_SHA256, "the script's own default on amd64")
+        self.assertEqual(got["script_sha256"], "<unset>", "no sha is handed to the script; it asserts its own pin")
 
     def test_linux_arm64_renders_its_own_strings(self) -> None:
         got = self.pipeline("Linux", "ARM64")
@@ -448,7 +451,7 @@ class D1Amd64Unchanged(_SandboxCase):
             "s3://autom8y-terraform/duckdb-extensions/v1.4.4/linux_arm64/mysql_scanner.duckdb_extension.gz",
         )
         self.assertEqual(got["expected"], ARM64_SHA256)
-        self.assertEqual(got["script_sha256"], ARM64_SHA256)
+        self.assertEqual(got["script_sha256"], "<unset>", "no sha is handed to the script; it asserts its own pin")
         self.assertNotEqual(got["cache_key"], TODAY_CACHE_KEY)
 
 
@@ -541,10 +544,15 @@ class D1Fetch(_SandboxCase):
         self.assertIsNone(self.box.read("aws.argv"))
         self.assertIsNone(self.box.read("script.seen"))
 
-    def test_an_empty_sha_fails_closed_before_the_script(self) -> None:
-        result = self.fetch("linux_arm64", "")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIsNone(self.box.read("script.seen"))
+    def test_no_sha_is_handed_to_the_script(self) -> None:
+        # The sandbox offers a selected sha in the step env on purpose: an export put back
+        # would pass it on, and this reads RED. An empty sha is refused by the guard, not here.
+        for sha256 in (ARM64_SHA256, ""):
+            with self.subTest(sha=sha256[:12] or "empty"):
+                (self.box.root / "script.seen").unlink(missing_ok=True)
+                result = self.fetch("linux_arm64", sha256)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.box.kv("script.seen").get("sha256"), "<unset>")
 
 
 if __name__ == "__main__":

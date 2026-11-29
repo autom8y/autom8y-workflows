@@ -123,7 +123,8 @@ jobs:
           persist-credentials: false
 
       # Standard library only: no install, no network, no cloud call. The tests run the
-      # reusable's D1 blocks with fake runner values and stub aws, curl and sha256sum.
+      # reusable's D1 blocks with fake runner values, and stub aws, sha256sum and the
+      # caller's fetch script.
       - name: Run tests
         run: python3 -B -S -m unittest -v tests.test_d1_vendor_pin
 
