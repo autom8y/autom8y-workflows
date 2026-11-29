@@ -55,14 +55,16 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: autom8y
-          repositories: autom8y-data,autom8y-asana,autom8y-ads,autom8y-sms,autom8y-scheduling,autom8y-dev-x
+          # autom8y-sms is left out on purpose: its service is parked, and no bump PR may be opened there.
+          # Add it back to this line and to SATELLITES below only when it is unparked.
+          repositories: autom8y-data,autom8y-asana,autom8y-ads,autom8y-scheduling,autom8y-dev-x
 
       - name: Open lockstep-bump PRs across satellites
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           NEW_SHA: ${{ inputs.sha || github.sha }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
-          SATELLITES: "autom8y-data autom8y-asana autom8y-ads autom8y-sms autom8y-scheduling autom8y-dev-x"
+          SATELLITES: "autom8y-data autom8y-asana autom8y-ads autom8y-scheduling autom8y-dev-x"
           WF_PATH: ".github/workflows/test.yml"
         run: |
           set -euo pipefail
