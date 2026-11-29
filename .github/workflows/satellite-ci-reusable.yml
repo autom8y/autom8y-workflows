@@ -255,9 +255,47 @@ on:
         default: 'standard'
         required: false
 
-      # --- Optional: Contract/governance test support ---
+      # --- Optional: runner for the test job and coverage-aggregate ---
+      # One runner label as a plain string, or a JSON list of labels (a value
+      # that starts with "[" is read with fromJSON, and used as a list only if
+      # its first label is not empty; an empty list stays the literal string,
+      # which matches no runner). At the default (or when empty) the test job
+      # runs exactly as before, on the hosted label that runner_size selects,
+      # and coverage-aggregate on its own fixed runner. Any other value selects
+      # the runner of both: for the test job it takes precedence over
+      # runner_size, and coverage-aggregate follows it because the shard
+      # coverage data records absolute paths. matrix-prep and conformance-gate
+      # follow keyless_runs_on instead; every other job keeps its own fixed
+      # runner (tests/test_check_lock_sources.py checks this). The value comes
+      # from the caller's own repository variable; this file names no runner
+      # label other than the hosted defaults.
+      test_runs_on:
+        description: 'Runner for the test job (the sharded suite) and for coverage-aggregate, which must share its runner class: one label, or a JSON list of labels (a value starting with "["). matrix-prep and conformance-gate follow keyless_runs_on; every other job keeps its fixed runner. Defaults to the hosted label ubuntu-latest, where runner_size still applies to the test job; an empty value means the default. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
+        type: string
+        default: 'ubuntu-latest'
+        required: false
+
+      # --- Optional: runner for the keyless jobs only ---
+      # The same value forms as test_runs_on. It moves only matrix-prep and
+      # conformance-gate, the jobs that read no stored value and no repository
+      # variable, hold no id-token permission and sign in to no cloud or App
+      # (tests/test_check_lock_sources.py checks this). At the default (or when
+      # empty) each runs exactly as before, on its own fixed runner. lock-sources
+      # is not one of them: it reads a repository variable and stays identical to
+      # its standalone wrapper. coverage-aggregate is not either: it follows
+      # test_runs_on, because the shard coverage data records absolute paths. The
+      # value comes from the caller's own repository variable; this file names no
+      # runner label other than the hosted defaults.
+      keyless_runs_on:
+        description: 'Runner for the keyless jobs only (matrix-prep and conformance-gate): one label, or a JSON list of labels (a value starting with "["); no other job reads it. Defaults to the hosted label ubuntu-latest, where each of these jobs keeps its own runner; an empty value means the default. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
+        type: string
+        default: 'ubuntu-latest'
+        required: false
+
+      # --- Retired: governance repository checkout ---
+      # Kept defined so that callers which still pass it do not fail.
       governance_repo_root:
-        description: 'Path to checkout autom8y-api-schemas for contract/governance tests (relative to workspace)'
+        description: 'Retired and ignored. The test job no longer checks out a governance repository; when set, the job prints a warning. Remove it from the caller.'
         type: string
         default: ''
 
@@ -374,9 +412,111 @@ jobs:
           LOCK_SOURCES_ACCOUNT: ${{ vars.AWS_ACCOUNT_ID }}
         run: python3 -I .lock-source-canonical/.github/scripts/run_lock_sources.py --canonical .lock-source-canonical --tree github.sha=caller-sha --tree PR-head=caller-pr-head --require-canonical-on-main
 
+  candidate-wheel:
+    # Consumer-gate candidate fetch. The candidate wheel is an artifact of a
+    # run in autom8y/autom8y, and reading it from another repository needs an
+    # App installation token, so this is the only job on the candidate path
+    # that holds the App credentials. It runs no caller code: no checkout, no
+    # setup-uv, no uv. It re-uploads the wheel as an artifact of THIS run, and
+    # lint and test download that artifact without any token input.
+    #
+    # It runs only on a workflow_dispatch at the caller's default branch with
+    # a candidate run id set, and mints only after its inputs check passes.
+    # Everywhere else (every pull request and push) it is skipped, and lint
+    # and test, whose if: starts with !cancelled(), run as before. A
+    # candidate run outside that event and ref finds no artifact, so lint and
+    # test fail at their download step instead of testing the lock.
+    # The comment sits inside the job so that the lock-sources job above stays
+    # identical to its standalone wrapper (tests/test_check_lock_sources.py).
+    name: Candidate wheel (consumer-gate)
+    needs: lock-sources
+    if: ${{ !cancelled() && (inputs.candidate_wheel_run_id != '' && github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+
+    steps:
+      - name: Require lock-sources success
+        env:
+          LOCK_SOURCES_RESULT: ${{ needs.lock-sources.result }}
+        run: |
+          if [ "$LOCK_SOURCES_RESULT" != "success" ]; then
+            echo "::error::lock-sources did not succeed (result: ${LOCK_SOURCES_RESULT}); failing this job instead of skipping it"
+            exit 1
+          fi
+          echo "lock-sources succeeded"
+
+      # Inputs check before any token, with no `if:`. It applies the first
+      # half of the lint and test inputs guard: the four candidate inputs are
+      # set together or not at all, and whitespace counts as empty. With none
+      # set it writes mode=none and the steps below are skipped; with some but
+      # not all set, or a run id that is not numeric, it fails the job. Only
+      # mode=candidate lets the token, the fetch and the upload run.
+      - name: Candidate inputs check (all four or none, before any token)
+        id: candidate-inputs
+        shell: bash
+        env:
+          CONSUMER_GATE_SDK_NAME: ${{ inputs.candidate_sdk_name }}
+          CONSUMER_GATE_SDK_VERSION: ${{ inputs.candidate_sdk_version }}
+          CONSUMER_GATE_WHEEL_RUN_ID: ${{ inputs.candidate_wheel_run_id }}
+          CONSUMER_GATE_CORRELATION_ID: ${{ inputs.dispatch_correlation_id }}
+        run: |
+          set -euo pipefail
+          SET_COUNT=0
+          for VALUE in "$CONSUMER_GATE_SDK_NAME" "$CONSUMER_GATE_SDK_VERSION" "$CONSUMER_GATE_WHEEL_RUN_ID" "$CONSUMER_GATE_CORRELATION_ID"; do
+            if [ -n "${VALUE//[[:space:]]/}" ]; then
+              SET_COUNT=$((SET_COUNT + 1))
+            fi
+          done
+          if [ "$SET_COUNT" -eq 0 ]; then
+            echo "consumer-gate inputs: none set; no candidate to fetch"
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$SET_COUNT" -ne 4 ]; then
+            echo "::error::consumer-gate inputs: ${SET_COUNT} of 4 set. candidate_sdk_name, candidate_sdk_version, candidate_wheel_run_id and dispatch_correlation_id are set together or not at all (whitespace counts as empty)"
+            exit 1
+          fi
+          if ! [[ "$CONSUMER_GATE_WHEEL_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::consumer-gate inputs: candidate_wheel_run_id is not a numeric workflow run id"
+            exit 1
+          fi
+          echo "mode=candidate" >> "$GITHUB_OUTPUT"
+
+      - name: Generate App token for cross-repo artifact download (consumer-gate)
+        id: cross-repo-app-token
+        if: steps.candidate-inputs.outputs.mode == 'candidate'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0 (node24)
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: autom8y
+          repositories: autom8y
+          permission-actions: read
+
+      - name: Download candidate SDK wheel from the publish run (consumer-gate)
+        if: steps.candidate-inputs.outputs.mode == 'candidate'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0 (node24)
+        with:
+          name: consumer-gate-wheel-${{ inputs.candidate_sdk_name }}-${{ github.event.repository.name }}
+          path: _candidate-wheel
+          repository: autom8y/autom8y
+          run-id: ${{ inputs.candidate_wheel_run_id }}
+          github-token: ${{ steps.cross-repo-app-token.outputs.token }}
+
+      - name: Upload candidate SDK wheel to this run (consumer-gate)
+        if: steps.candidate-inputs.outputs.mode == 'candidate'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (node24)
+        with:
+          name: consumer-gate-candidate
+          path: _candidate-wheel
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
   lint:
     name: Lint & Type Check
-    needs: lock-sources
+    needs: [lock-sources, candidate-wheel]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -933,41 +1073,22 @@ jobs:
 
       # sdk-contract-governance Sprint 3 + WS-alpha (2026-04-14): when invoked
       # by the consumer-gate the satellite must run its existing tests against
-      # a CANDIDATE SDK wheel, not the registry version. We download the wheel
-      # from the parent workflow run (autom8y/sdk-publish-v2.yml's
-      # consumer-gate job) and force-reinstall it into the venv.
+      # a CANDIDATE SDK wheel, not the registry version. The wheel comes from
+      # the candidate-wheel job of THIS run, which fetches it from the parent
+      # workflow run (autom8y/sdk-publish-v2.yml's consumer-gate job) and
+      # uploads it here as the consumer-gate-candidate artifact. This job
+      # downloads that same-run artifact, with no token input, and
+      # force-reinstalls it into the venv.
       #
-      # Cross-repo artifact auth requirement: actions/download-artifact@v4
-      # requires a token with actions:read on the SOURCE repo when
-      # `repository:` is set to a different repo than the runner's
-      # github.repository. The default GITHUB_TOKEN is scoped only to the
-      # satellite repo (issuer of the workflow run) and cannot read artifacts
-      # from autom8y/autom8y -- this manifests as "Not Found" (a
-      # permission-denied masquerading as 404). We mint a short-lived
-      # GitHub App installation token with owner:autom8y repositories:autom8y
-      # so the App's actions:read permission on that install scope authorizes
-      # the cross-repo download. The App (APP_ID/APP_PRIVATE_KEY) is
-      # already used elsewhere in this reusable workflow (integration,
-      # convention-check, contract-tests jobs).
-      - name: Generate App token for cross-repo artifact download (consumer-gate)
-        id: cross-repo-app-token
-        if: steps.consumer-gate-guard.outputs.mode == 'candidate'
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0 (node24)
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: autom8y
-          repositories: autom8y
-
+      # The cross-repository fetch needs an App installation token with
+      # actions:read on autom8y/autom8y. That token is minted only in the
+      # candidate-wheel job, which runs no caller code; this job holds none.
       - name: Download candidate SDK wheel (consumer-gate)
         if: steps.consumer-gate-guard.outputs.mode == 'candidate'
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0 (node24)
         with:
-          name: consumer-gate-wheel-${{ inputs.candidate_sdk_name }}-${{ github.event.repository.name }}
+          name: consumer-gate-candidate
           path: _candidate-wheel
-          repository: autom8y/autom8y
-          run-id: ${{ inputs.candidate_wheel_run_id }}
-          github-token: ${{ steps.cross-repo-app-token.outputs.token }}
 
       - name: Force-install candidate SDK wheel (consumer-gate)
         if: steps.consumer-gate-guard.outputs.mode == 'candidate'
@@ -1222,7 +1343,7 @@ jobs:
     name: Matrix Prep
     needs: lock-sources
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest') && (startsWith(inputs.keyless_runs_on, '[') && fromJSON(inputs.keyless_runs_on)[0] && fromJSON(inputs.keyless_runs_on) || inputs.keyless_runs_on) || 'ubuntu-latest' }}
     permissions: {}
     timeout-minutes: 2
     outputs:
@@ -1253,12 +1374,12 @@ jobs:
           echo "Resolved shard list for test_splits=${TEST_SPLITS}: ${LIST}"
 
   test:
-    needs: [matrix-prep, lint, lock-sources]
+    needs: [matrix-prep, lint, lock-sources, candidate-wheel]
     # Keep shard checks running and failing on lint failure. A bare dependency would
     # skip required shards, which can satisfy branch protection as skipped.
     if: ${{ !cancelled() && (needs.matrix-prep.result == 'success' || needs.lock-sources.result != 'success') }}
     name: Test${{ inputs.test_splits > 1 && format(' (shard {0}/{1})', matrix.shard, inputs.test_splits) || '' }}
-    runs-on: ${{ inputs.runner_size == 'large' && 'ubuntu-latest-large' || 'ubuntu-latest' }}
+    runs-on: ${{ (inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest') && (startsWith(inputs.test_runs_on, '[') && fromJSON(inputs.test_runs_on)[0] && fromJSON(inputs.test_runs_on) || inputs.test_runs_on) || (inputs.runner_size == 'large' && 'ubuntu-latest-large' || 'ubuntu-latest') }}
     timeout-minutes: ${{ inputs.test_timeout }}
     permissions:
       id-token: write
@@ -1751,34 +1872,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Generate App token for governance repo checkout
-        id: governance-app-token
-        if: inputs.governance_repo_root != ''
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0 (node24)
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: autom8y
-          repositories: autom8y-api-schemas
-
-      - name: Checkout governance repo (contract tests)
-        if: inputs.governance_repo_root != ''
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
-        with:
-          repository: autom8y/autom8y-api-schemas
-          path: ${{ inputs.governance_repo_root }}
-          token: ${{ steps.governance-app-token.outputs.token }}
-          sparse-checkout: |
-            .ledge/
-            src/
-            tests/contracts/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Set GOVERNANCE_REPO_ROOT
+      # governance_repo_root is retired: this job no longer checks out a second
+      # repository. The input stays defined so that callers which still pass it
+      # keep working; this step tells them to remove it. It also points
+      # GOVERNANCE_REPO_ROOT at a path under RUNNER_TEMP that is never created,
+      # so any remaining reader of the variable fails loudly instead of
+      # resolving some other root on its own.
+      - name: governance_repo_root is retired and ignored
         if: inputs.governance_repo_root != ''
         run: |
-          echo "GOVERNANCE_REPO_ROOT=${{ github.workspace }}/${{ inputs.governance_repo_root }}" >> $GITHUB_ENV
+          echo "::warning title=governance_repo_root is retired::The governance_repo_root input is retired and ignored. Remove it from the calling workflow."
+          echo "GOVERNANCE_REPO_ROOT=${RUNNER_TEMP}/governance-repo-root-retired-not-created" >> "$GITHUB_ENV"
 
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
@@ -1847,10 +1951,24 @@ jobs:
           input-name: test_env
 
       # --- D1 vendor-pin (HANDOFF H4): pinned mysql_scanner runner-setup ------
-      # Make CI exercise the SAME pinned linux_amd64 mysql_scanner binary the
-      # deploy image vendors, so MATERIALIZATION_MODE=attach drill tests cannot
-      # silently fall back to the unpinned DuckDB REPOSITORY resolver (which
-      # re-opens the SIGSEGV the D1 pin eradicates — autom8y-data ADR-D1).
+      # Make CI exercise the same signed mysql_scanner build the deploy image
+      # vendors (DuckDB v1.4.4, build 35d1b2c), on the runner's platform, so
+      # MATERIALIZATION_MODE=attach drill tests cannot silently fall back to the
+      # unpinned DuckDB REPOSITORY resolver (which re-opens the SIGSEGV the D1 pin
+      # eradicates — autom8y-data ADR-D1).
+      #
+      # PER-PLATFORM PIN (D1 owner's ruling, claims row 14397): the first step
+      # below maps runner.os/runner.arch to ONE row, and the directory, the cache
+      # key, the S3 object path and the guard's expected sha256 all read that row.
+      #   Linux/X64   -> linux_amd64, 082d998e...730e31 (unchanged: hosted amd64
+      #                  renders today's directory, key, object path and sha exactly)
+      #   Linux/ARM64 -> linux_arm64, d51b2214...69ea7e (the gunzipped sha256 of
+      #                  DuckDB's official v1.4.4 linux_arm64 file)
+      #   anything else -> ::error:: and exit 1, before any fetch.
+      # The arm64 row also needs the arm64 object in the bucket (P3) and the
+      # ci-read role's s3:GetObject on it (P4, a policy change in autom8y
+      # terraform, not in this file); until both land, an arm64 cache miss fails
+      # closed at the fetch.
       #
       # FLEET-SHARED NO-OP CONTRACT: every step below self-gates on the presence
       # of scripts/ci_fetch_pinned_mysql_scanner.sh in the CALLER repo. autom8y-data
@@ -1864,13 +1982,50 @@ jobs:
       # SIGSEGV. Every failure mode below fails the job (empty presign, fetch/auth
       # failure, sha256 mismatch, absent binary, cache-poison). The fail-closed
       # fetch asserts themselves live in the caller-owned script (curl -fSL + gunzip
-      # + sha256 assert + place); H4 only presigns -> exports the two env vars ->
-      # calls the script, and adds a cache-poison guard for the cache-HIT path.
-      - name: Resolve DUCKDB_EXTENSION_DIRECTORY (D1 vendor-pin)
+      # + sha256 assert + place); H4 only presigns -> exports the env vars ->
+      # calls the script, and adds a cache-poison guard that runs on the cache-HIT
+      # and the cache-MISS path alike.
+      #
+      # runner.os and runner.arch reach the shell through env: only, never by an
+      # expression inside run:. The row leaves this step as step outputs, which
+      # the later steps read through their own env:, so no caller value or input
+      # can steer the platform, the sha or the object path.
+      - name: Select pinned mysql_scanner platform (D1 vendor-pin)
+        id: d1-platform
         if: hashFiles('scripts/ci_fetch_pinned_mysql_scanner.sh') != ''
+        env:
+          D1_RUNNER_OS: ${{ runner.os }}
+          D1_RUNNER_ARCH: ${{ runner.arch }}
         run: |
           set -euo pipefail
-          DIR="${RUNNER_TEMP}/duckdb-extensions/v1.4.4/linux_amd64"
+          case "${D1_RUNNER_OS}/${D1_RUNNER_ARCH}" in
+            Linux/X64)
+              PLATFORM="linux_amd64"
+              SHA256="082d998e0cf2ddebf6a59cb1fb180b307ff4556c355b8da5afe483809b730e31"
+              ;;
+            Linux/ARM64)
+              PLATFORM="linux_arm64"
+              SHA256="d51b22141ce104672309836de3cd9eb3628c2c73f7348d3284dbaea38769ea7e"
+              ;;
+            *)
+              echo "::error::D1 vendor-pin: no pinned mysql_scanner for runner.os=${D1_RUNNER_OS} runner.arch=${D1_RUNNER_ARCH}; failing closed before any fetch"
+              exit 1
+              ;;
+          esac
+          {
+            echo "platform=${PLATFORM}"
+            echo "sha256=${SHA256}"
+            echo "sha16=${SHA256:0:16}"
+          } >> "$GITHUB_OUTPUT"
+          echo "D1: ${D1_RUNNER_OS}/${D1_RUNNER_ARCH} -> ${PLATFORM} (sha256 ${SHA256:0:12})"
+
+      - name: Resolve DUCKDB_EXTENSION_DIRECTORY (D1 vendor-pin)
+        if: hashFiles('scripts/ci_fetch_pinned_mysql_scanner.sh') != ''
+        env:
+          D1_PLATFORM: ${{ steps.d1-platform.outputs.platform }}
+        run: |
+          set -euo pipefail
+          DIR="${RUNNER_TEMP}/duckdb-extensions/v1.4.4/${D1_PLATFORM:?D1: no platform selected; failing closed}"
           mkdir -p "$DIR"
           echo "DUCKDB_EXTENSION_DIRECTORY=${DIR}" >> "$GITHUB_ENV"
           echo "D1: DUCKDB_EXTENSION_DIRECTORY=${DIR}"
@@ -1878,31 +2033,43 @@ jobs:
       # NO restore-keys: a near-miss prefix restore is the silent-drift failure
       # mode (it would hydrate a DIFFERENT binary into the path, which the
       # cache-poison guard below would then reject — but we refuse the near-miss
-      # outright so the miss path re-fetches the exact pinned asset).
+      # outright so the miss path re-fetches the exact pinned asset). The key
+      # carries the platform and the first 16 hex of that platform's sha256, so an
+      # amd64 entry and an arm64 entry can never share a key; on Linux/X64 it
+      # renders exactly today's key, so existing hosted entries keep hitting.
       - name: Cache pinned mysql_scanner binary (D1 vendor-pin)
         id: cache-mysql-scanner
         if: hashFiles('scripts/ci_fetch_pinned_mysql_scanner.sh') != ''
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5 (node24)
         with:
           path: ${{ env.DUCKDB_EXTENSION_DIRECTORY }}
-          key: duckdb-mysql-scanner-${{ runner.os }}-linux_amd64-v1.4.4-sha256-082d998e0cf2ddeb
+          key: duckdb-mysql-scanner-${{ runner.os }}-${{ steps.d1-platform.outputs.platform }}-v1.4.4-sha256-${{ steps.d1-platform.outputs.sha16 }}
 
-      # On cache MISS only: presign the S3 object (mirrors monorepo #312
+      # On cache MISS only: presign the platform's S3 object (mirrors monorepo #312
       # service-build.yml) and call the caller-owned fetch script, which env-guards,
-      # curls -fSL, gunzips, sha256-asserts (default 082d998e...730e31) and places
-      # $DUCKDB_EXTENSION_DIRECTORY/mysql_scanner.duckdb_extension.
+      # curls -fSL, gunzips, sha256-asserts and places
+      # $DUCKDB_EXTENSION_DIRECTORY/mysql_scanner.duckdb_extension. The step hands
+      # the script only the URL and the directory, never a sha: the script asserts
+      # its own pin table, and the guard below asserts the selected row's sha256,
+      # so the two pins stay independent and the guard alone refuses another
+      # platform's bytes, right after this fetch.
       - name: Fetch pinned mysql_scanner on cache miss (D1 vendor-pin)
         if: hashFiles('scripts/ci_fetch_pinned_mysql_scanner.sh') != '' && steps.cache-mysql-scanner.outputs.cache-hit != 'true'
+        env:
+          D1_PLATFORM: ${{ steps.d1-platform.outputs.platform }}
         run: |
           set -euo pipefail
           # The github-actions-ci-read role (assumed above via OIDC) holds s3:GetObject
-          # on exactly this one object,
+          # on exactly the linux_amd64 object,
           # duckdb-extensions/v1.4.4/linux_amd64/mysql_scanner.duckdb_extension.gz
           # (S-122 S2; deploy held the whole linux_amd64/* prefix, monorepo #312), so
           # the presigned URL it mints is itself fetchable by curl -fSL (presign
-          # inherits the caller's perms). A new key needs a ci-read policy change first.
+          # inherits the caller's perms). The linux_arm64 object beside it needs the
+          # ci-read policy change (P4) first; without it the arm64 fetch is refused
+          # and the job fails closed. The object path comes only from the selected row.
+          OBJECT="s3://autom8y-terraform/duckdb-extensions/v1.4.4/${D1_PLATFORM:?D1: no platform selected; failing closed}/mysql_scanner.duckdb_extension.gz"
           FETCH_URL=$(aws s3 presign \
-            s3://autom8y-terraform/duckdb-extensions/v1.4.4/linux_amd64/mysql_scanner.duckdb_extension.gz \
+            "${OBJECT}" \
             --expires-in 1800)
           echo "::add-mask::$FETCH_URL"
           # FAIL-CLOSED: an empty presign would make the fetch script's REQUIRED-env
@@ -1915,15 +2082,30 @@ jobs:
           export MYSQL_SCANNER_FETCH_URL="$FETCH_URL"
           bash scripts/ci_fetch_pinned_mysql_scanner.sh
 
-      # Cache-poison guard — runs whenever the D1 gate is on (covers the cache-HIT
-      # path, where the fetch script is skipped and never re-asserts the sha). If the
-      # cached/fetched binary is absent or its sha256 drifts from the ADR-D1 pin, the
-      # job fails closed rather than running drills against a wrong/unpinned binary.
+      # Cache-poison guard — runs whenever the D1 gate is on, on the cache-HIT path
+      # (where the fetch script is skipped and never re-asserts the sha) AND right
+      # after the fetch on a MISS. It asserts the SELECTED platform's sha256, so an
+      # arm64 runner holding amd64 bytes (or the reverse) fails here, before any
+      # test LOADs the extension. If the cached/fetched binary is absent, sits in
+      # another platform's directory, or its sha256 drifts from the ADR-D1 pin for
+      # this platform, the job fails closed rather than running drills against a
+      # wrong/unpinned binary.
       - name: Assert pinned mysql_scanner sha256 (D1 vendor-pin)
         if: hashFiles('scripts/ci_fetch_pinned_mysql_scanner.sh') != ''
+        env:
+          D1_PLATFORM: ${{ steps.d1-platform.outputs.platform }}
+          D1_EXPECTED_SHA256: ${{ steps.d1-platform.outputs.sha256 }}
         run: |
           set -euo pipefail
-          EXPECTED="082d998e0cf2ddebf6a59cb1fb180b307ff4556c355b8da5afe483809b730e31"
+          PLATFORM="${D1_PLATFORM:?D1: no platform selected; failing closed}"
+          EXPECTED="${D1_EXPECTED_SHA256:?D1: no expected sha256 selected; failing closed}"
+          case "${DUCKDB_EXTENSION_DIRECTORY}" in
+            */"${PLATFORM}") ;;
+            *)
+              echo "::error::D1 cache-poison guard: DUCKDB_EXTENSION_DIRECTORY=${DUCKDB_EXTENSION_DIRECTORY} is not the ${PLATFORM} directory; failing closed"
+              exit 1
+              ;;
+          esac
           BIN="${DUCKDB_EXTENSION_DIRECTORY}/mysql_scanner.duckdb_extension"
           if [ ! -f "$BIN" ]; then
             echo "::error::D1 cache-poison guard: pinned binary absent at ${BIN}; refusing to run drills against the unpinned REPOSITORY resolver"
@@ -1931,7 +2113,7 @@ jobs:
           fi
           COMPUTED="$(sha256sum "$BIN" | awk '{print $1}')"
           if [ "$COMPUTED" != "$EXPECTED" ]; then
-            echo "::error::D1 cache-poison guard: sha256 mismatch for ${BIN}"
+            echo "::error::D1 cache-poison guard: sha256 mismatch for ${BIN} on ${PLATFORM}: expected ${EXPECTED:0:12}, computed ${COMPUTED:0:12}"
             echo "  expected: ${EXPECTED}"
             echo "  computed: ${COMPUTED}"
             exit 1
@@ -1943,26 +2125,13 @@ jobs:
         run: uv sync --no-sources ${{ inputs.test_extras }}
 
       # sdk-contract-governance Sprint 3 + WS-alpha (2026-04-14):
-      # see lint job for full rationale on the App-token auth path.
-      - name: Generate App token for cross-repo artifact download (consumer-gate)
-        id: cross-repo-app-token
-        if: steps.consumer-gate-guard.outputs.mode == 'candidate'
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0 (node24)
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: autom8y
-          repositories: autom8y
-
+      # the candidate-wheel job fetches the wheel; see the lint job's comment.
       - name: Download candidate SDK wheel (consumer-gate)
         if: steps.consumer-gate-guard.outputs.mode == 'candidate'
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0 (node24)
         with:
-          name: consumer-gate-wheel-${{ inputs.candidate_sdk_name }}-${{ github.event.repository.name }}
+          name: consumer-gate-candidate
           path: _candidate-wheel
-          repository: autom8y/autom8y
-          run-id: ${{ inputs.candidate_wheel_run_id }}
-          github-token: ${{ steps.cross-repo-app-token.outputs.token }}
 
       - name: Force-install candidate SDK wheel (consumer-gate)
         if: steps.consumer-gate-guard.outputs.mode == 'candidate'
@@ -2301,7 +2470,8 @@ jobs:
     # Default-off (coverage_threshold_aggregate: 0) — no existing caller breaks.
     if: ${{ !cancelled() && (needs.test.result == 'success' || needs.lock-sources.result != 'success') && (inputs.test_splits > 1 && inputs.coverage_threshold_aggregate > 0 && inputs.pytest_disable_coverage != true) }}
     needs: [test, lock-sources]
-    runs-on: ubuntu-latest
+    # Follows test_runs_on, not keyless_runs_on: the shard data records absolute paths.
+    runs-on: ${{ (inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest') && (startsWith(inputs.test_runs_on, '[') && fromJSON(inputs.test_runs_on)[0] && fromJSON(inputs.test_runs_on) || inputs.test_runs_on) || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -3389,7 +3559,7 @@ jobs:
     name: Fleet Conformance Gate
     needs: lock-sources
     if: ${{ !cancelled() && (inputs.conformance_gate) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest') && (startsWith(inputs.keyless_runs_on, '[') && fromJSON(inputs.keyless_runs_on)[0] && fromJSON(inputs.keyless_runs_on) || inputs.keyless_runs_on) || 'ubuntu-latest' }}
     timeout-minutes: 3
     permissions:
       contents: read

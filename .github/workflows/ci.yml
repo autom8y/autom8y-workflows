@@ -111,6 +111,23 @@ jobs:
       - name: Run tests
         run: python3 -B -S -m unittest -v tests.test_check_lock_sources
 
+  d1-vendor-pin-tests:
+    name: D1 vendor-pin tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
+        with:
+          persist-credentials: false
+
+      # Standard library only: no install, no network, no cloud call. The tests run the
+      # reusable's D1 blocks with fake runner values, and stub aws, sha256sum and the
+      # caller's fetch script.
+      - name: Run tests
+        run: python3 -B -S -m unittest -v tests.test_d1_vendor_pin
+
   consumer-gate-check-tests:
     name: Consumer-gate check tests
     runs-on: ubuntu-latest
