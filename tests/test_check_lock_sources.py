@@ -1600,16 +1600,61 @@ class WorkflowWiring(unittest.TestCase):
         " || (inputs.runner_size == 'large' && 'ubuntu-latest-large' || 'ubuntu-latest') }}"
     )
 
-    def test_only_the_test_job_takes_its_runner_from_inputs(self) -> None:
-        """Only jobs.test.runs-on reads inputs; a job that names the App pair keeps a literal runs-on."""
+    # The keyless jobs and each one's runs-on before keyless_runs_on. Each reads no store and
+    # no repository variable, holds no id-token permission and has no sign-in step. Each takes
+    # inputs.keyless_runs_on in the test job's form, with that runs-on as its fallback, so the
+    # default leaves it where it was. lock-sources is not one: it reads a repository variable
+    # and must stay identical to its wrapper. A change that adds or removes one updates this map.
+    KEYLESS_FALLBACK = {
+        "matrix-prep": "'ubuntu-latest'",
+        "coverage-aggregate": "'ubuntu-latest'",
+        "conformance-gate": "'ubuntu-latest'",
+    }
+    KEYLESS_SELECT = (
+        "(inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest')"
+        " && (startsWith(inputs.keyless_runs_on, '[') && fromJSON(inputs.keyless_runs_on)[0]"
+        " && fromJSON(inputs.keyless_runs_on) || inputs.keyless_runs_on)"
+    )
+
+    # A YAML anchor (and so any alias or merge key) could pull one job's mapping into another.
+    ANCHOR = re.compile(r"[:-][ \t]+&[A-Za-z0-9_-]+")
+
+    def test_only_the_test_and_keyless_jobs_take_their_runner_from_inputs(self) -> None:
+        """test reads test_runs_on, each keyless job reads keyless_runs_on, and no other runs-on reads
+        inputs; an input-selectable job names neither the App pair nor the store, and a job that
+        names the App pair keeps a literal runs-on."""
         pair_names = ("app_id", "app_private_key")  # compared case-insensitively
         store = "secrets"  # the job-level store of repository values
+        # What a keyless job may not hold, each matched on a lower-cased line. The must-find
+        # control below runs these same matchers over the whole file.
+        keyless_bars = {
+            "store": lambda l: re.search(r"\b" + store + r"\b", l) is not None,
+            "repository variable": lambda l: "vars." in l,
+            "id-token permission": lambda l: "id-token" in l,
+            "cloud sign-in": lambda l: "aws-actions/configure-aws-credentials" in l,
+            "App sign-in": lambda l: "actions/create-github-app-token" in l,
+        }
         lines = _lines(WORKFLOW)
         test_job = _job_lines(WORKFLOW, "test")
         with self.subTest(check="test runs-on is the pinned expression"):
             self.assertEqual(_job_key(test_job, "runs-on"), [self.TEST_RUNS_ON])
         with self.subTest(check="no store reference in the test job"):
             self.assertEqual([l for l in test_job if re.search(r"\b" + store + r"\b", l.lower())], [])
+        with self.subTest(check="the keyless form is the test job's form"):
+            same_form = self.KEYLESS_SELECT.replace("keyless_runs_on", "test_runs_on")
+            self.assertTrue(self.TEST_RUNS_ON.startswith("${{ " + same_form + " || "))
+        for name, fallback in self.KEYLESS_FALLBACK.items():
+            with self.subTest(keyless=name):
+                job = _job_lines(WORKFLOW, name)
+                folded_job = [l.lower() for l in job]
+                self.assertEqual(_job_key(job, "runs-on"), ["${{ " + self.KEYLESS_SELECT + " || " + fallback + " }}"])
+                for bar, hit in keyless_bars.items():
+                    self.assertEqual([l for l in folded_job if hit(l)], [], msg=bar)
+        with self.subTest(check="must-find control: each keyless bar matches elsewhere in the file"):
+            folded_lines = [l.lower() for l in lines]
+            for bar, hit in keyless_bars.items():
+                self.assertTrue(any(hit(l) for l in folded_lines), msg=bar)
+        selectable = {"test", *self.KEYLESS_FALLBACK}
         pair_jobs = []
         for name in _job_names(lines):
             with self.subTest(job=name):
@@ -1617,8 +1662,8 @@ class WorkflowWiring(unittest.TestCase):
                 runs_on = _job_key(job, "runs-on")
                 self.assertEqual(len(runs_on), 1, "one single-line runs-on per job")
                 names_pair = any(n in line.lower() for line in job for n in pair_names)
-                if name == "test":
-                    self.assertFalse(names_pair, "the input-selectable job must not name the App pair")
+                if name in selectable:
+                    self.assertFalse(names_pair, "an input-selectable job must not name the App pair")
                 else:
                     self.assertNotIn("inputs.", runs_on[0])
                 if names_pair:
@@ -1640,6 +1685,15 @@ class WorkflowWiring(unittest.TestCase):
                 if inside:
                     top_env.append(line.lower())
             self.assertFalse([l for l in top_env if any(n in l for n in pair_names)])
+        with self.subTest(check="no workflow-level env reading the store"):
+            # L1: a workflow-level env reaches every job, the input-selectable ones included.
+            self.assertFalse([l for l in top_env if re.search(r"\b" + store + r"\b", l)])
+        with self.subTest(check="no YAML anchor anywhere in the file"):
+            # L2: with no anchor defined, no alias or merge key can pull in another job's mapping.
+            self.assertEqual([l for l in lines if self.ANCHOR.search(l)], [])
+        with self.subTest(check="must-find control: the anchor pattern matches a line that has one"):
+            self.assertIsNotNone(self.ANCHOR.search("    timeout-minutes: &shared-timeout 2"))
+            self.assertIsNotNone(self.ANCHOR.search("      - &shared-step"))
         with self.subTest(check="must-find control, pinned"):
             self.assertEqual(sorted(pair_jobs), sorted(self.PAIR_JOBS))
 
