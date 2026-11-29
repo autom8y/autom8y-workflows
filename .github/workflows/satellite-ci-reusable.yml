@@ -255,19 +255,22 @@ on:
         default: 'standard'
         required: false
 
-      # --- Optional: runner for the test job only ---
+      # --- Optional: runner for the test job and coverage-aggregate ---
       # One runner label as a plain string, or a JSON list of labels (a value
       # that starts with "[" is read with fromJSON, and used as a list only if
       # its first label is not empty; an empty list stays the literal string,
-      # which matches no runner). At the default (or when
-      # empty) the test job runs exactly as before, on the hosted label that
-      # runner_size selects. Any other value selects the test job's runner and
-      # takes precedence over runner_size. Every other job keeps its own fixed
+      # which matches no runner). At the default (or when empty) the test job
+      # runs exactly as before, on the hosted label that runner_size selects,
+      # and coverage-aggregate on its own fixed runner. Any other value selects
+      # the runner of both: for the test job it takes precedence over
+      # runner_size, and coverage-aggregate follows it because the shard
+      # coverage data records absolute paths. matrix-prep and conformance-gate
+      # follow keyless_runs_on instead; every other job keeps its own fixed
       # runner (tests/test_check_lock_sources.py checks this). The value comes
       # from the caller's own repository variable; this file names no runner
       # label other than the hosted defaults.
       test_runs_on:
-        description: 'Runner for the test job only (the sharded suite): one label, or a JSON list of labels (a value starting with "["); every other job keeps its fixed runner. Defaults to the hosted label ubuntu-latest, where runner_size still applies; an empty value means the default. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
+        description: 'Runner for the test job (the sharded suite) and for coverage-aggregate, which must share its runner class: one label, or a JSON list of labels (a value starting with "["). matrix-prep and conformance-gate follow keyless_runs_on; every other job keeps its fixed runner. Defaults to the hosted label ubuntu-latest, where runner_size still applies to the test job; an empty value means the default. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
         type: string
         default: 'ubuntu-latest'
         required: false
