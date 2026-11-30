@@ -256,38 +256,40 @@ on:
         required: false
 
       # --- Optional: runner for the test job and coverage-aggregate ---
-      # One runner label as a plain string, or a JSON list of labels (a value
-      # that starts with "[" is read with fromJSON, and used as a list only if
-      # its first label is not empty; an empty list stays the literal string,
-      # which matches no runner). At the default (or when empty) the test job
-      # runs exactly as before, on the hosted label that runner_size selects,
-      # and coverage-aggregate on its own fixed runner. Any other value selects
-      # the runner of both: for the test job it takes precedence over
-      # runner_size, and coverage-aggregate follows it because the shard
-      # coverage data records absolute paths. matrix-prep and conformance-gate
-      # follow keyless_runs_on instead; every other job keeps its own fixed
-      # runner (tests/test_check_lock_sources.py checks this). The value comes
-      # from the caller's own repository variable; this file names no runner
-      # label other than the hosted defaults.
+      # One runner label as a plain string (no JSON list / fromJSON branch;
+      # H14 / F-B), applied on pull_request events only. On every other event
+      # (push, merge_group, workflow_dispatch, schedule, pull_request_target,
+      # etc.) and at the default (or when empty), the test job runs on the
+      # hosted label that runner_size selects and coverage-aggregate runs on
+      # ubuntu-latest. On pull_request with any other non-empty label, both
+      # jobs use it: for test it takes precedence over runner_size, and
+      # coverage-aggregate follows it because the shard coverage data records
+      # absolute paths. matrix-prep and conformance-gate follow
+      # keyless_runs_on instead; every other job keeps its own fixed runner
+      # (tests/test_check_lock_sources.py checks this). The value comes from
+      # the caller's own repository variable; this file names no runner label
+      # other than the hosted defaults.
       test_runs_on:
-        description: 'Runner for the test job (the sharded suite) and for coverage-aggregate, which must share its runner class: one label, or a JSON list of labels (a value starting with "["). matrix-prep and conformance-gate follow keyless_runs_on; every other job keeps its fixed runner. Defaults to the hosted label ubuntu-latest, where runner_size still applies to the test job; an empty value means the default. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
+        description: 'Single runner label for the test job (the sharded suite) and for coverage-aggregate, applied on pull_request events only (no JSON list). On non-pull_request events or when empty/ubuntu-latest, test falls back to runner_size (ubuntu-latest or ubuntu-latest-large) and coverage-aggregate falls back to ubuntu-latest. matrix-prep and conformance-gate follow keyless_runs_on; every other job keeps its fixed runner. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
         type: string
         default: 'ubuntu-latest'
         required: false
 
       # --- Optional: runner for the keyless jobs only ---
-      # The same value forms as test_runs_on. It moves only matrix-prep and
+      # One runner label as a plain string (no JSON list / fromJSON branch),
+      # applied on pull_request events only. It moves only matrix-prep and
       # conformance-gate, the jobs that read no stored value and no repository
       # variable, hold no id-token permission and sign in to no cloud or App
-      # (tests/test_check_lock_sources.py checks this). At the default (or when
-      # empty) each runs exactly as before, on its own fixed runner. lock-sources
-      # is not one of them: it reads a repository variable and stays identical to
-      # its standalone wrapper. coverage-aggregate is not either: it follows
-      # test_runs_on, because the shard coverage data records absolute paths. The
-      # value comes from the caller's own repository variable; this file names no
-      # runner label other than the hosted defaults.
+      # (tests/test_check_lock_sources.py checks this). On non-pull_request
+      # events or at the default (or when empty), each runs on ubuntu-latest.
+      # lock-sources is not one of them: it reads a repository variable and
+      # stays identical to its standalone wrapper. coverage-aggregate is not
+      # either: it follows test_runs_on, because the shard coverage data
+      # records absolute paths. The value comes from the caller's own
+      # repository variable; this file names no runner label other than the
+      # hosted defaults.
       keyless_runs_on:
-        description: 'Runner for the keyless jobs only (matrix-prep and conformance-gate): one label, or a JSON list of labels (a value starting with "["); no other job reads it. Defaults to the hosted label ubuntu-latest, where each of these jobs keeps its own runner; an empty value means the default. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
+        description: 'Single runner label for the keyless jobs only (matrix-prep and conformance-gate), applied on pull_request events only (no JSON list); no other job reads it. On non-pull_request events or when empty/ubuntu-latest, each job runs on ubuntu-latest. Callers opt in by passing their own repository variable; no other runner label is named in this file.'
         type: string
         default: 'ubuntu-latest'
         required: false
@@ -1343,7 +1345,7 @@ jobs:
     name: Matrix Prep
     needs: lock-sources
     if: ${{ !cancelled() }}
-    runs-on: ${{ (inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest') && (startsWith(inputs.keyless_runs_on, '[') && fromJSON(inputs.keyless_runs_on)[0] && fromJSON(inputs.keyless_runs_on) || inputs.keyless_runs_on) || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest' && inputs.keyless_runs_on || 'ubuntu-latest' }}
     permissions: {}
     timeout-minutes: 2
     outputs:
@@ -1379,7 +1381,7 @@ jobs:
     # skip required shards, which can satisfy branch protection as skipped.
     if: ${{ !cancelled() && (needs.matrix-prep.result == 'success' || needs.lock-sources.result != 'success') }}
     name: Test${{ inputs.test_splits > 1 && format(' (shard {0}/{1})', matrix.shard, inputs.test_splits) || '' }}
-    runs-on: ${{ (inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest') && (startsWith(inputs.test_runs_on, '[') && fromJSON(inputs.test_runs_on)[0] && fromJSON(inputs.test_runs_on) || inputs.test_runs_on) || (inputs.runner_size == 'large' && 'ubuntu-latest-large' || 'ubuntu-latest') }}
+    runs-on: ${{ github.event_name == 'pull_request' && inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest' && inputs.test_runs_on || (inputs.runner_size == 'large' && 'ubuntu-latest-large' || 'ubuntu-latest') }}
     timeout-minutes: ${{ inputs.test_timeout }}
     permissions:
       id-token: write
@@ -2471,7 +2473,7 @@ jobs:
     if: ${{ !cancelled() && (needs.test.result == 'success' || needs.lock-sources.result != 'success') && (inputs.test_splits > 1 && inputs.coverage_threshold_aggregate > 0 && inputs.pytest_disable_coverage != true) }}
     needs: [test, lock-sources]
     # Follows test_runs_on, not keyless_runs_on: the shard data records absolute paths.
-    runs-on: ${{ (inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest') && (startsWith(inputs.test_runs_on, '[') && fromJSON(inputs.test_runs_on)[0] && fromJSON(inputs.test_runs_on) || inputs.test_runs_on) || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest' && inputs.test_runs_on || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -3559,7 +3561,7 @@ jobs:
     name: Fleet Conformance Gate
     needs: lock-sources
     if: ${{ !cancelled() && (inputs.conformance_gate) }}
-    runs-on: ${{ (inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest') && (startsWith(inputs.keyless_runs_on, '[') && fromJSON(inputs.keyless_runs_on)[0] && fromJSON(inputs.keyless_runs_on) || inputs.keyless_runs_on) || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest' && inputs.keyless_runs_on || 'ubuntu-latest' }}
     timeout-minutes: 3
     permissions:
       contents: read
