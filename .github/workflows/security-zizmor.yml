@@ -11,11 +11,16 @@ on:
         type: string
         required: false
         default: none
+      runs_on:
+        description: 'Runner label; empty means the hosted default.'
+        type: string
+        default: ''
+        required: false
 
 jobs:
   zizmor:
     name: Actions Security Audit
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs_on || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read

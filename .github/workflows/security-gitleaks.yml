@@ -13,11 +13,16 @@ on:
         type: string
         required: false
         default: ''
+      runs_on:
+        description: 'Runner label; empty means the hosted default.'
+        type: string
+        default: ''
+        required: false
 
 jobs:
   gitleaks:
     name: Secrets Scan
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs_on || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -30,9 +35,26 @@ jobs:
 
       - name: Install gitleaks
         run: |
+          set -euo pipefail
           GITLEAKS_VERSION=8.24.3
-          GITLEAKS_SHA256=9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c
-          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          # One asset and one pin per platform, each from the release's own
+          # checksums file. A platform with no pin fails here, by name.
+          platform="$(uname -s)/$(uname -m)"
+          case "$platform" in
+            Linux/x86_64)
+              GITLEAKS_ASSET="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+              GITLEAKS_SHA256=9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c
+              ;;
+            Linux/aarch64)
+              GITLEAKS_ASSET="gitleaks_${GITLEAKS_VERSION}_linux_arm64.tar.gz"
+              GITLEAKS_SHA256=5f2edbe1f49f7b920f9e06e90759947d3c5dfc16f752fb93aaafc17e9d14cf07
+              ;;
+            *)
+              echo "::error title=gitleaks unsupported platform::no pinned gitleaks ${GITLEAKS_VERSION} for runner platform '${platform}'; only Linux/x86_64 and Linux/aarch64 are pinned"
+              exit 1
+              ;;
+          esac
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_ASSET}"
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
           tar xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C /usr/local/bin gitleaks
 
