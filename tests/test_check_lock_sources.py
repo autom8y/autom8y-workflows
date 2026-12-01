@@ -1591,30 +1591,30 @@ class WorkflowWiring(unittest.TestCase):
     # The jobs that name the App pair today. A change that adds or removes one updates this set.
     PAIR_JOBS = ("candidate-wheel", "integration", "spectral-validation", "semantic-score", "trivy-gate")
 
-    # The test job's whole runs-on. An empty JSON list, or one whose first label is empty,
-    # stays a literal string: the [0] guard sits before "|| inputs.test_runs_on".
+    # The test job's whole runs-on (H14 / F-B): pull_request only, single label (no fromJSON array
+    # branch). Every non-pull_request event falls back to runner_size regardless of test_runs_on.
     TEST_RUNS_ON = (
-        "${{ (inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest')"
-        " && (startsWith(inputs.test_runs_on, '[') && fromJSON(inputs.test_runs_on)[0]"
-        " && fromJSON(inputs.test_runs_on) || inputs.test_runs_on)"
+        "${{ github.event_name == 'pull_request'"
+        " && inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest'"
+        " && inputs.test_runs_on"
         " || (inputs.runner_size == 'large' && 'ubuntu-latest-large' || 'ubuntu-latest') }}"
     )
 
-    # The whole runs-on of matrix-prep and conformance-gate: the test job's form on
-    # keyless_runs_on, falling back to the hosted label each ran on before.
+    # The whole runs-on of matrix-prep and conformance-gate: the test job's PR-only single-label
+    # form on keyless_runs_on, falling back to ubuntu-latest on non-PR events or default/empty.
     KEYLESS_RUNS_ON = (
-        "${{ (inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest')"
-        " && (startsWith(inputs.keyless_runs_on, '[') && fromJSON(inputs.keyless_runs_on)[0]"
-        " && fromJSON(inputs.keyless_runs_on) || inputs.keyless_runs_on)"
+        "${{ github.event_name == 'pull_request'"
+        " && inputs.keyless_runs_on != '' && inputs.keyless_runs_on != 'ubuntu-latest'"
+        " && inputs.keyless_runs_on"
         " || 'ubuntu-latest' }}"
     )
-    # coverage-aggregate's whole runs-on: the test job's form on test_runs_on, because the shard
-    # data records absolute paths, falling back to the hosted label it ran on before (no
-    # runner_size branch: the large hosted label has the same workspace path).
+    # coverage-aggregate's whole runs-on: the test job's PR-only single-label form on
+    # test_runs_on, because the shard data records absolute paths, falling back to ubuntu-latest
+    # on non-PR events or default/empty (no runner_size branch: large hosted has the same path).
     COVERAGE_RUNS_ON = (
-        "${{ (inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest')"
-        " && (startsWith(inputs.test_runs_on, '[') && fromJSON(inputs.test_runs_on)[0]"
-        " && fromJSON(inputs.test_runs_on) || inputs.test_runs_on)"
+        "${{ github.event_name == 'pull_request'"
+        " && inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest'"
+        " && inputs.test_runs_on"
         " || 'ubuntu-latest' }}"
     )
     # The jobs other than test whose runs-on reads an input, each with its pinned runs-on. None
@@ -1709,6 +1709,136 @@ class WorkflowWiring(unittest.TestCase):
             self.assertIsNotNone(self.ANCHOR.search("      - &shared-step"))
         with self.subTest(check="must-find control, pinned"):
             self.assertEqual(sorted(pair_jobs), sorted(self.PAIR_JOBS))
+
+    def test_selectable_runs_on_pr_only_and_single_label(self) -> None:
+        """H14 / F-B: every input-selectable runs-on resolves to the caller label ONLY on
+        pull_request, falls back to hosted on every other event, and carries no fromJSON array
+        branch (a JSON-array string stays a plain string, never parsed into a list)."""
+
+        def _eval_gha_runs_on(expr: str, event_name: str, inputs: dict[str, str]) -> object:
+            # Minimal faithful GitHub Actions expression evaluator for the pinned runs-on forms
+            # (==, !=, &&, ||, parentheses, string literals, github.event_name, inputs.<key>).
+            body = expr.strip()
+            self.assertTrue(body.startswith("${{") and body.endswith("}}"), msg=expr)
+            src = body[3:-2].strip()
+            tok_re = re.compile(
+                r"\s*(?:('(?:[^']|'')*')|(==|!=|&&|\|\||[()])|([A-Za-z_][A-Za-z0-9_.]*))"
+            )
+            tokens: list[tuple[str, str]] = []
+            pos = 0
+            while pos < len(src):
+                m = tok_re.match(src, pos)
+                self.assertIsNotNone(m, msg=f"unexpected token at {pos}: {src[pos:]!r}")
+                if m.group(1) is not None:
+                    tokens.append(("STR", m.group(1)[1:-1].replace("''", "'")))
+                elif m.group(2) is not None:
+                    tokens.append(("OP", m.group(2)))
+                else:
+                    tokens.append(("ID", m.group(3)))
+                pos = m.end()
+            idx = 0
+
+            def parse_or() -> object:
+                nonlocal idx
+                val = parse_and()
+                while idx < len(tokens) and tokens[idx] == ("OP", "||"):
+                    idx += 1
+                    rhs = parse_and()
+                    val = val if val else rhs
+                return val
+
+            def parse_and() -> object:
+                nonlocal idx
+                val = parse_cmp()
+                while idx < len(tokens) and tokens[idx] == ("OP", "&&"):
+                    idx += 1
+                    rhs = parse_cmp()
+                    val = rhs if val else val
+                return val
+
+            def parse_cmp() -> object:
+                nonlocal idx
+                val = parse_atom()
+                while idx < len(tokens) and tokens[idx][0] == "OP" and tokens[idx][1] in ("==", "!="):
+                    op = tokens[idx][1]
+                    idx += 1
+                    rhs = parse_atom()
+                    val = (val == rhs) if op == "==" else (val != rhs)
+                return val
+
+            def parse_atom() -> object:
+                nonlocal idx
+                kind, tok = tokens[idx]
+                if kind == "OP" and tok == "(":
+                    idx += 1
+                    val = parse_or()
+                    self.assertEqual(tokens[idx], ("OP", ")"))
+                    idx += 1
+                    return val
+                idx += 1
+                if kind == "STR":
+                    return tok
+                self.assertEqual(kind, "ID")
+                if tok == "github.event_name":
+                    return event_name
+                if tok.startswith("inputs."):
+                    return inputs[tok.split(".", 1)[1]]
+                raise AssertionError(f"unsupported identifier {tok!r}")
+
+            result = parse_or()
+            self.assertEqual(idx, len(tokens))
+            return result
+
+        # 1. No fromJSON / startsWith array branch remains in any selectable job's runs-on.
+        selectable_jobs = {
+            "test": ("test_runs_on", True),
+            "coverage-aggregate": ("test_runs_on", False),
+            "matrix-prep": ("keyless_runs_on", False),
+            "conformance-gate": ("keyless_runs_on", False),
+        }
+        non_pr_events = (
+            "push",
+            "merge_group",
+            "workflow_dispatch",
+            "schedule",
+            "pull_request_target",
+            "release",
+            "repository_dispatch",
+        )
+        for job_name, (input_key, honors_size) in selectable_jobs.items():
+            expr = _job_key(_job_lines(WORKFLOW, job_name), "runs-on")[0]
+            with self.subTest(job=job_name, check="no array branch"):
+                self.assertNotIn("fromJSON", expr)
+                self.assertNotIn("fromJson", expr)
+                self.assertNotIn("startsWith", expr)
+            for size in ("standard", "large"):
+                hosted = "ubuntu-latest-large" if (honors_size and size == "large") else "ubuntu-latest"
+                for val, want_pr in (
+                    ("", hosted),
+                    ("ubuntu-latest", hosted),
+                    ("custom-runner", "custom-runner"),
+                    ('["self-hosted","lab"]', '["self-hosted","lab"]'),
+                ):
+                    env_in = {input_key: val, "runner_size": size}
+                    with self.subTest(job=job_name, event="pull_request", val=val, size=size):
+                        got = _eval_gha_runs_on(expr, "pull_request", env_in)
+                        self.assertIsInstance(got, str)
+                        self.assertEqual(got, want_pr)
+                    for ev in non_pr_events:
+                        with self.subTest(job=job_name, event=ev, val=val, size=size):
+                            got = _eval_gha_runs_on(expr, ev, env_in)
+                            self.assertIsInstance(got, str)
+                            self.assertEqual(got, hosted)
+
+        # 2. Must-fail control: an unguarded expression leaks custom-runner on push.
+        unguarded = (
+            "${{ inputs.test_runs_on != '' && inputs.test_runs_on != 'ubuntu-latest'"
+            " && inputs.test_runs_on || 'ubuntu-latest' }}"
+        )
+        self.assertEqual(
+            _eval_gha_runs_on(unguarded, "push", {"test_runs_on": "custom-runner", "runner_size": "standard"}),
+            "custom-runner",
+        )
 
     def test_standalone_wrapper_has_no_dependents(self) -> None:
         self.assertEqual(_job_names(_lines(WRAPPER)), [_JOB])
