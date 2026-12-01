@@ -418,7 +418,9 @@ jobs:
     # Consumer-gate candidate fetch. The candidate wheel is an artifact of a
     # run in autom8y/autom8y, and reading it from another repository needs an
     # App installation token, so this is the only job on the candidate path
-    # that holds the App credentials. It runs no caller code: no checkout, no
+    # that holds App credentials: the read-only CI App's (DESIGN-M6 Phase 2),
+    # not the deploy-class fleet App pair, narrowed to actions:read on
+    # autom8y. It runs no caller code: no checkout, no
     # setup-uv, no uv. It re-uploads the wheel as an artifact of THIS run, and
     # lint and test download that artifact without any token input.
     #
@@ -490,8 +492,8 @@ jobs:
         if: steps.candidate-inputs.outputs.mode == 'candidate'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0 (node24)
         with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_READ_APP_ID }}
+          private-key: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
           owner: autom8y
           repositories: autom8y
           permission-actions: read
@@ -3176,14 +3178,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Generate GitHub App token
+      # The read-only CI App (DESIGN-M6 Phase 2), not the deploy-class fleet
+      # App pair: the token only reads the fleet ruleset, so it is narrowed to
+      # contents:read on autom8y-api-schemas.
+      - name: Generate GitHub App token (read-only CI App)
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0 (node24)
         with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_READ_APP_ID }}
+          private-key: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
           owner: autom8y
           repositories: autom8y-api-schemas
+          permission-contents: read
 
       - name: Fetch fleet ruleset
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
@@ -3664,7 +3670,8 @@ jobs:
 
     steps:
       # autom8y/autom8y is private; the caller's GITHUB_TOKEN cannot read it.
-      # Same App-token pattern as the consumer-gate cross-repo download above,
+      # Same read-only CI App pattern as the consumer-gate cross-repo download
+      # above (DESIGN-M6 Phase 2; not the deploy-class fleet App pair),
       # narrowed to contents:read on the one repository it reads.
       - name: Require lock-sources success
         env:
@@ -3680,8 +3687,8 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0 (node24)
         with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.CI_READ_APP_ID }}
+          private-key: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
           owner: autom8y
           repositories: autom8y
           permission-contents: read
