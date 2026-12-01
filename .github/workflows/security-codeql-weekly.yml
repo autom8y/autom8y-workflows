@@ -1,0 +1,110 @@
+name: "Security: Weekly CodeQL Analysis"
+
+# DESIGN-M6 Phase 2 Part (3): shared reusable weekly CodeQL workflow for
+# satellite repositories replacing per-PR/push GitHub CodeQL Default Setup.
+# Callers schedule this weekly (plus workflow_dispatch) and confirm one green
+# run before disabling Default Setup so zero coverage gap occurs.
+on:
+  workflow_call:
+    inputs:
+      languages:
+        description: >-
+          Comma-separated CodeQL languages to analyze (default: python; Ruby is
+          excluded and not allowlisted). Allowed values (no spaces, no
+          duplicates): python, go, javascript-typescript, actions, java-kotlin,
+          cpp, csharp, swift.
+        type: string
+        required: false
+        default: 'python'
+      queries:
+        description: >-
+          CodeQL query suite: default, security-extended, or
+          security-and-quality.
+        type: string
+        required: false
+        default: 'security-extended'
+      runs_on:
+        description: 'Runner label; empty means the hosted default (ubuntu-latest).'
+        type: string
+        required: false
+        default: ''
+      timeout_minutes:
+        description: 'Job timeout in minutes (default: 30).'
+        type: number
+        required: false
+        default: 30
+
+jobs:
+  analyze:
+    name: CodeQL (${{ inputs.languages }})
+    runs-on: ${{ inputs.runs_on || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Validate CodeQL inputs
+        env:
+          LANGUAGES: ${{ inputs.languages }}
+          QUERIES: ${{ inputs.queries }}
+        run: |
+          set -euo pipefail
+          case "$QUERIES" in
+            default | security-extended | security-and-quality) ;;
+            *)
+              echo "::error::unsupported CodeQL queries suite (must be default, security-extended, or security-and-quality)"
+              exit 1
+              ;;
+          esac
+          if [ -z "$LANGUAGES" ]; then
+            echo "::error::languages must not be empty"
+            exit 1
+          fi
+          case "$LANGUAGES" in
+            *$'\n'* | *$'\r'*)
+              echo "::error::languages must be a single line with no CR/LF characters"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$LANGUAGES" =~ ^[a-z-]+(,[a-z-]+)*$ ]]; then
+            echo "::error::languages must be comma-separated lowercase allowlisted names with no spaces or empty entries"
+            exit 1
+          fi
+          IFS=',' read -r -a lang_list <<< "$LANGUAGES"
+          seen=","
+          for lang in "${lang_list[@]}"; do
+            case "$lang" in
+              python | go | javascript-typescript | actions | java-kotlin | cpp | csharp | swift) ;;
+              *)
+                echo "::error::unsupported CodeQL language '$lang'"
+                exit 1
+                ;;
+            esac
+            case "$seen" in
+              *",$lang,"*)
+                echo "::error::duplicate CodeQL language '$lang'"
+                exit 1
+                ;;
+            esac
+            seen="${seen}${lang},"
+          done
+
+      - name: Checkout repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4.36.2 (node24)
+        with:
+          languages: ${{ inputs.languages }}
+          queries: ${{ inputs.queries }}
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4.36.2 (node24)
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4.36.2 (node24)
+        with:
+          category: "/language:${{ inputs.languages }}"
