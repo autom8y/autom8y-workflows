@@ -3503,6 +3503,9 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: autom8y
           repositories: a8
+          # Still the fleet App pair: a8 is outside the read-only CI App's
+          # installation. Narrowed to the one read the next step makes.
+          permission-contents: read
 
       - name: Fetch canonical semantic-score
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
