@@ -961,7 +961,7 @@ class TestScanScopeSelection:
         base, head = _branch_off(stub, 2)
         rc, log = stub.run_step(event=_pr_event(base, head))
         assert rc == 0
-        assert _log_opts(stub) == f"^{base} ^{ORIGIN_MAIN} {head}"
+        assert _log_opts(stub) == f"^{ORIGIN_MAIN} {head}"
         _expect(log, contains=("Scanning the 2 commit(s) of this pull_request range",))
         assert "--exit-code" not in _stub_args(stub)
 
@@ -969,7 +969,7 @@ class TestScanScopeSelection:
         base, head = _branch_off(stub, 1)
         rc, log = stub.run_step(event=_pr_event(base, head, ref="refs/heads/main", name="merge_group"))
         assert rc == 0
-        assert _log_opts(stub) == f"^{base} ^{ORIGIN_MAIN} {head}"
+        assert _log_opts(stub) == f"^{ORIGIN_MAIN} {head}"
         _expect(log, contains=("Scanning the 1 commit(s) of this merge_group range",))
 
     def test_a_finding_in_the_range_fails_even_when_history_is_report_only(self, stub: Repo) -> None:
@@ -1019,19 +1019,49 @@ class TestScanScopeSelection:
             assert rc == 1, f"head {bad!r} was accepted"
         assert _stub_args(stub) is None
 
-    def test_base_commit_missing_falls_back_to_the_base_branch(self, stub: Repo) -> None:
-        # The repository has no origin remote, so the fetch fails without a network.
+    def test_base_branch_alone_bounds_the_range_when_it_resolves(self, stub: Repo) -> None:
         _, head = _branch_off(stub, 1)
         rc, log = stub.run_step(event=_pr_event(ABSENT_SHA, head))
         assert rc == 0
-        _expect(log, contains=("could not be fetched", "Scanning the 1 commit(s)"))
+        _expect(log, contains=("Scanning the 1 commit(s)",), lacks=("fetching", "bounding the range by base commit"))
         assert _log_opts(stub) == f"^{ORIGIN_MAIN} {head}"
 
+    def test_base_commit_off_the_base_branch_hides_nothing(self, stub: Repo) -> None:
+        # R1: the event's base commit X is not an ancestor of origin/main (a
+        # rewritten or stale base, an earlier merge-queue group). X is reachable
+        # from the head but not from the branch, so it lands and must be scanned.
+        root = stub.rev()
+        stub.commit("main/1.txt", "main 1\n", "main 1")
+        stub.git("update-ref", ORIGIN_MAIN, stub.rev())
+        stub.git("checkout", "-q", "-b", "side", root)
+        stub.commit("side/x.txt", "x\n", "off-branch base")
+        off_branch_base = stub.rev()
+        stub.commit("change/0.txt", "change\n", "change")
+        head = stub.rev()
+        rc, log = stub.run_step(event=_pr_event(off_branch_base, head))
+        assert rc == 0
+        assert _log_opts(stub) == f"^{ORIGIN_MAIN} {head}"
+        _expect(log, contains=("Scanning the 2 commit(s)",))
+        # Control: excluding the base commit as well would have hidden it.
+        hidden = subprocess.run(
+            ["git", "rev-list", "--count", head, f"^{off_branch_base}", f"^{ORIGIN_MAIN}"],
+            cwd=stub.root, env=stub.env, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        assert hidden == "1"
+
+    def test_base_commit_bounds_the_range_when_the_branch_ref_is_missing(self, stub: Repo) -> None:
+        base, head = _branch_off(stub, 2)
+        rc, log = stub.run_step(event=_pr_event(base, head, ref="release"))
+        assert rc == 0
+        assert _log_opts(stub) == f"^{base} {head}"
+        _expect(log, contains=("bounding the range by base commit", "Scanning the 2 commit(s)"))
+
     def test_no_base_at_all_fails(self, stub: Repo) -> None:
+        # The repository has no origin remote, so the fetch fails without a network.
         stub.commit("change/0.txt", "change\n", "change")
         rc, log = stub.run_step(event=_pr_event(ABSENT_SHA, stub.rev()))
         assert rc == 1
-        _expect(log, contains=("the range has no lower bound",))
+        _expect(log, contains=("could not be fetched", "the range has no lower bound"))
         assert _stub_args(stub) is None
 
     def test_other_events_scan_full_history_and_enforce_by_default(self, stub: Repo) -> None:

@@ -71,9 +71,10 @@ jobs:
           tar xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C /usr/local/bin gitleaks
 
       # Scope: on pull_request and merge_group only the change's own commits are
-      # scanned (git log <head> ^<base sha> ^origin/<base branch>), so findings
-      # already in the base history do not fail every pull request. Every other
-      # event scans full git history.
+      # scanned (git log <head> ^origin/<base branch>, or <head> ^<base sha> only
+      # when the base branch ref is missing), so findings already in the base
+      # history do not fail every pull request. Every other event scans full
+      # git history.
       # Exit code: a range scan is always ENFORCING: gitleaks exits 1 on findings
       # (--exit-code default), so this step fails the job. A full-history scan
       # enforces too, unless the caller sets history-scan: report; then gitleaks
@@ -81,10 +82,9 @@ jobs:
       # any gitleaks error still fails it.
       # Range edge cases: a head commit missing from the checkout, or a range
       # with no base at all, fails the job (an unscanned change never passes).
-      # A base commit missing from the checkout (base branch force-pushed) is
-      # fetched once; if that fails, the base branch alone bounds the range. A
-      # range with no new commits (head already in the base) passes with a
-      # notice and writes no report.
+      # When the base branch ref is missing and the base commit is too, the
+      # base commit is fetched once. A range with no new commits (head already
+      # in the base branch) passes with a notice and writes no report.
       # --redact: findings are redacted before they are matched against the
       # baseline or written to the SARIF report.
       # No --verbose: gitleaks does not print findings. The "List findings" step
@@ -139,21 +139,25 @@ jobs:
                 echo "::error title=Secrets scan range::the head commit '${RANGE_HEAD_SHA}' of this $EVENT_NAME event is not in the checkout, so its commits cannot be scanned."
                 exit 1
               fi
+              # The base branch alone bounds the range when it resolves. The event's
+              # base sha is used only when it does not: a base sha that is not an
+              # ancestor of the base branch (rewritten or stale base, an earlier
+              # merge-queue group) would hide commits that will land.
               exclude=()
-              if [[ "$RANGE_BASE_SHA" =~ $sha_re ]]; then
+              base_branch="${RANGE_BASE_REF#refs/heads/}"
+              if [ -n "$base_branch" ] && git rev-parse -q --verify "refs/remotes/origin/${base_branch}^{commit}" >/dev/null; then
+                exclude=("^refs/remotes/origin/${base_branch}")
+              elif [[ "$RANGE_BASE_SHA" =~ $sha_re ]]; then
+                echo "Base branch '${base_branch}' is not in the checkout; bounding the range by base commit ${RANGE_BASE_SHA:0:12}."
                 if ! git cat-file -e "${RANGE_BASE_SHA}^{commit}" 2>/dev/null; then
                   echo "Base commit ${RANGE_BASE_SHA:0:12} is not in the checkout; fetching it."
                   if ! GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet origin "$RANGE_BASE_SHA"; then
-                    echo "::warning title=Secrets scan range::base commit ${RANGE_BASE_SHA:0:12} could not be fetched; the base branch alone bounds the range."
+                    echo "::warning title=Secrets scan range::base commit ${RANGE_BASE_SHA:0:12} could not be fetched."
                   fi
                 fi
                 if git cat-file -e "${RANGE_BASE_SHA}^{commit}" 2>/dev/null; then
-                  exclude+=("^${RANGE_BASE_SHA}")
+                  exclude=("^${RANGE_BASE_SHA}")
                 fi
-              fi
-              base_branch="${RANGE_BASE_REF#refs/heads/}"
-              if [ -n "$base_branch" ] && git rev-parse -q --verify "refs/remotes/origin/${base_branch}^{commit}" >/dev/null; then
-                exclude+=("^refs/remotes/origin/${base_branch}")
               fi
               if [ "${#exclude[@]}" -eq 0 ]; then
                 echo "::error title=Secrets scan range::neither the base commit '${RANGE_BASE_SHA}' nor the base branch '${base_branch}' is in the checkout, so the range has no lower bound."
