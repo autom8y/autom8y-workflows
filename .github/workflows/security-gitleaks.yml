@@ -13,6 +13,18 @@ on:
         type: string
         required: false
         default: ''
+      history-scan:
+        description: >-
+          What a full-history scan does with a finding: 'enforce' (the default)
+          fails the job; 'report' lists it and passes. Full history is scanned on
+          every event except pull_request and merge_group. Those two scan only the
+          change's own commits (base..head) and always fail on a finding,
+          whatever this input says. Set 'report' in a repository whose history
+          holds findings that are triaged elsewhere, so push and schedule runs
+          stay green while every pull request stays fail-able.
+        type: string
+        required: false
+        default: 'enforce'
       runs_on:
         description: 'Runner label; empty means the hosted default.'
         type: string
@@ -58,8 +70,21 @@ jobs:
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
           tar xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C /usr/local/bin gitleaks
 
-      # Exit code is ENFORCING: gitleaks exits 1 on findings (--exit-code default),
-      # so this step fails the job.
+      # Scope: on pull_request and merge_group only the change's own commits are
+      # scanned (git log <head> ^<base sha> ^origin/<base branch>), so findings
+      # already in the base history do not fail every pull request. Every other
+      # event scans full git history.
+      # Exit code: a range scan is always ENFORCING: gitleaks exits 1 on findings
+      # (--exit-code default), so this step fails the job. A full-history scan
+      # enforces too, unless the caller sets history-scan: report; then gitleaks
+      # runs with --exit-code 0, the step warns with the count and passes, and
+      # any gitleaks error still fails it.
+      # Range edge cases: a head commit missing from the checkout, or a range
+      # with no base at all, fails the job (an unscanned change never passes).
+      # A base commit missing from the checkout (base branch force-pushed) is
+      # fetched once; if that fails, the base branch alone bounds the range. A
+      # range with no new commits (head already in the base) passes with a
+      # notice and writes no report.
       # --redact: findings are redacted before they are matched against the
       # baseline or written to the SARIF report.
       # No --verbose: gitleaks does not print findings. The "List findings" step
@@ -75,6 +100,11 @@ jobs:
       - name: Run gitleaks
         env:
           BASELINE_PATH: ${{ inputs.baseline-path }}
+          HISTORY_SCAN: ${{ inputs.history-scan }}
+          EVENT_NAME: ${{ github.event_name }}
+          RANGE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          RANGE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          RANGE_BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
         run: |
           if ! grep -qs '^id = "autom8y-service-api-key"' .gitleaks.toml; then
             if [ -f .gitleaks.toml ]; then
@@ -101,6 +131,59 @@ jobs:
             echo "::warning::.gitleaks.toml defines autom8y-service-api-key, which replaces the shared rule."
           fi
           args=(detect --source . --redact --report-format sarif --report-path gitleaks-results.sarif)
+          case "$EVENT_NAME" in
+            pull_request|merge_group)
+              mode=enforce
+              sha_re='^[0-9a-f]{40}([0-9a-f]{24})?$'
+              if ! [[ "$RANGE_HEAD_SHA" =~ $sha_re ]] || ! git cat-file -e "${RANGE_HEAD_SHA}^{commit}" 2>/dev/null; then
+                echo "::error title=Secrets scan range::the head commit '${RANGE_HEAD_SHA}' of this $EVENT_NAME event is not in the checkout, so its commits cannot be scanned."
+                exit 1
+              fi
+              exclude=()
+              if [[ "$RANGE_BASE_SHA" =~ $sha_re ]]; then
+                if ! git cat-file -e "${RANGE_BASE_SHA}^{commit}" 2>/dev/null; then
+                  echo "Base commit ${RANGE_BASE_SHA:0:12} is not in the checkout; fetching it."
+                  if ! GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet origin "$RANGE_BASE_SHA"; then
+                    echo "::warning title=Secrets scan range::base commit ${RANGE_BASE_SHA:0:12} could not be fetched; the base branch alone bounds the range."
+                  fi
+                fi
+                if git cat-file -e "${RANGE_BASE_SHA}^{commit}" 2>/dev/null; then
+                  exclude+=("^${RANGE_BASE_SHA}")
+                fi
+              fi
+              base_branch="${RANGE_BASE_REF#refs/heads/}"
+              if [ -n "$base_branch" ] && git rev-parse -q --verify "refs/remotes/origin/${base_branch}^{commit}" >/dev/null; then
+                exclude+=("^refs/remotes/origin/${base_branch}")
+              fi
+              if [ "${#exclude[@]}" -eq 0 ]; then
+                echo "::error title=Secrets scan range::neither the base commit '${RANGE_BASE_SHA}' nor the base branch '${base_branch}' is in the checkout, so the range has no lower bound."
+                exit 1
+              fi
+              count=$(git rev-list --count "$RANGE_HEAD_SHA" "${exclude[@]}")
+              if [ "$count" -eq 0 ]; then
+                echo "::notice title=Secrets scan range::no new commits between ${RANGE_BASE_SHA:0:12} and ${RANGE_HEAD_SHA:0:12}; nothing to scan."
+                exit 0
+              fi
+              echo "Scanning the ${count} commit(s) of this $EVENT_NAME range (${RANGE_BASE_SHA:0:12}..${RANGE_HEAD_SHA:0:12}); any finding fails the job."
+              args+=(--log-opts "${exclude[*]} ${RANGE_HEAD_SHA}")
+              ;;
+            *)
+              mode="${HISTORY_SCAN:-enforce}"
+              case "$mode" in
+                enforce)
+                  echo "Scanning full history; any finding fails the job."
+                  ;;
+                report)
+                  echo "Scanning full history, report only (history-scan: report); findings are listed and the job passes."
+                  args+=(--exit-code 0)
+                  ;;
+                *)
+                  echo "::error::history-scan must be 'enforce' or 'report', not '${mode}'."
+                  exit 1
+                  ;;
+              esac
+              ;;
+          esac
           if [ -n "$BASELINE_PATH" ]; then
             if [ ! -f "$BASELINE_PATH" ]; then
               echo "::error::Baseline $BASELINE_PATH not found."
@@ -118,6 +201,12 @@ jobs:
             echo "No baseline; every finding fails the job."
           fi
           gitleaks "${args[@]}"
+          if [ "$mode" = report ]; then
+            found=$(jq '[.runs[].results[]?] | length' gitleaks-results.sarif)
+            if [ "$found" -gt 0 ]; then
+              echo "::warning title=Secrets scan report only::${found} finding(s) in full history; history-scan is report, so the job passes."
+            fi
+          fi
 
       - name: List findings
         if: always()
@@ -138,7 +227,7 @@ jobs:
           fi
 
       - name: Upload SARIF
-        if: always() && github.event.repository.visibility == 'public'
+        if: always() && github.event.repository.visibility == 'public' && hashFiles('gitleaks-results.sarif') != ''
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4.36.2 (node24)
         with:

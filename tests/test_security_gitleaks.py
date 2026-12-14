@@ -231,6 +231,12 @@ class Repo:
             capture_output=True,
         )
 
+    def rev(self, ref: str = "HEAD") -> str:
+        return subprocess.run(
+            ["git", "rev-parse", ref], cwd=self.root, env=self.env, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+
     def commit(self, rel: str, content: str, message: str) -> None:
         path = self.root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -278,9 +284,16 @@ class Repo:
     def summary(self) -> str:
         return self.summary_path.read_text() if self.summary_path.exists() else ""
 
-    def run_step(self, baseline_path: str | None = None, script: str | None = None) -> tuple[int, str]:
+    def run_step(
+        self,
+        baseline_path: str | None = None,
+        script: str | None = None,
+        event: dict[str, str] | None = None,
+    ) -> tuple[int, str]:
         """Run the scan step, then the listing step as the runner would (if: always()).
 
+        EVENT sets the step's expression-valued env (EVENT_NAME, RANGE_*,
+        HISTORY_SCAN); unset, they are empty, as on a push run.
         Returns the scan step's exit code and the combined log of both steps.
         """
         inputs = _workflow()[True]["workflow_call"]["inputs"]
@@ -289,6 +302,7 @@ class Repo:
         env["BASELINE_PATH"] = (
             str(inputs["baseline-path"].get("default", "")) if baseline_path is None else baseline_path
         )
+        env.update(event or {})
         rc, log = self.run(step["run"] if script is None else script, **env)
         listing = _optional_step(LIST_STEP)
         if listing is not None:
@@ -373,10 +387,41 @@ class TestStaticContract:
         assert inputs["baseline-path"]["default"] == ""
         assert inputs["baseline-path"]["required"] is False
         step = _step(RUN_STEP)
-        assert step["env"] == {"BASELINE_PATH": "${{ inputs.baseline-path }}"}
+        assert step["env"]["BASELINE_PATH"] == "${{ inputs.baseline-path }}"
         assert "${{" not in step["run"]
         assert '--baseline-path "$BASELINE_PATH"' in step["run"]
         assert ".gitleaks-baseline.json" not in step["run"]
+
+    def test_range_comes_from_the_event_through_env(self) -> None:
+        env = _step(RUN_STEP)["env"]
+        assert env["EVENT_NAME"] == "${{ github.event_name }}"
+        assert env["RANGE_BASE_SHA"] == (
+            "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}"
+        )
+        assert env["RANGE_HEAD_SHA"] == (
+            "${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}"
+        )
+        assert env["RANGE_BASE_REF"] == (
+            "${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}"
+        )
+        body = _step(RUN_STEP)["run"]
+        assert "pull_request|merge_group)" in body
+        assert '--log-opts "${exclude[*]} ${RANGE_HEAD_SHA}"' in body
+
+    def test_history_scan_defaults_to_enforce(self) -> None:
+        inputs = _workflow()[True]["workflow_call"]["inputs"]
+        assert inputs["history-scan"]["default"] == "enforce"
+        assert inputs["history-scan"]["required"] is False
+        assert _step(RUN_STEP)["env"]["HISTORY_SCAN"] == "${{ inputs.history-scan }}"
+
+    def test_full_history_is_still_fetched(self) -> None:
+        checkout = next(s for s in _steps() if s.get("uses", "").startswith("actions/checkout@"))
+        assert checkout["with"]["fetch-depth"] == 0
+        assert checkout["with"]["persist-credentials"] is False
+
+    def test_upload_skips_a_missing_report(self) -> None:
+        upload = next(s for s in _steps() if "upload-sarif" in s.get("uses", ""))
+        assert "hashFiles('gitleaks-results.sarif') != ''" in upload["if"]
 
     def test_install_verifies_the_download(self) -> None:
         prod = _step("Install gitleaks")["run"]
@@ -831,3 +876,216 @@ class TestShadowedServiceRule:
         rc, log = repo.run_step()
         assert rc == 1
         _expect(log, lacks=(SHADOW_WARNING,), values_absent=(value,))
+
+
+# ---------------------------------------------------------------------------
+# Scan scope: pull request range and full history
+# ---------------------------------------------------------------------------
+
+ORIGIN_MAIN = "refs/remotes/origin/main"
+ABSENT_SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _pr_event(base: str, head: str, ref: str = "main", name: str = "pull_request") -> dict[str, str]:
+    return {"EVENT_NAME": name, "RANGE_BASE_SHA": base, "RANGE_HEAD_SHA": head, "RANGE_BASE_REF": ref}
+
+
+# A stand-in for the gitleaks binary, so scan-scope selection is tested on any
+# host. It records its arguments, writes a SARIF report with STUB_RESULTS
+# results (no values, nothing secret), and exits as gitleaks does: the
+# --exit-code value (default 1) when there are results, 0 when there are none,
+# and 2 without a report when STUB_FAIL is set.
+STUB = r"""#!/bin/bash
+printf '%s\n' "$@" > "$STUB_ARGS"
+[ -z "${STUB_FAIL:-}" ] || exit 2
+report=""; code=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --report-path) report="$2"; shift ;;
+    --exit-code) code="$2"; shift ;;
+  esac
+  shift
+done
+n="${STUB_RESULTS:-0}"; results=""; i=0
+while [ "$i" -lt "$n" ]; do
+  [ -z "$results" ] || results="$results,"
+  results="$results"'{"ruleId":"stub-rule","locations":[{"physicalLocation":{"artifactLocation":{"uri":"f"},"region":{"startLine":1}}}],"partialFingerprints":{"commitSha":"0000"}}'
+  i=$((i + 1))
+done
+printf '{"runs":[{"results":[%s]}]}\n' "$results" > "$report"
+if [ "$n" -gt 0 ]; then exit "$code"; fi
+exit 0
+"""
+
+
+@pytest.fixture
+def stub(tmp_path: Path) -> Repo:
+    """A repository whose PATH has the stub in place of gitleaks."""
+    jq, git = shutil.which("jq"), shutil.which("git")
+    if jq is None or git is None:
+        pytest.skip("needs jq and git on PATH")
+    bindir = tmp_path / "stub-bin"
+    bindir.mkdir()
+    (bindir / "gitleaks").write_text(STUB)
+    (bindir / "gitleaks").chmod(0o755)
+    dirs = [str(bindir)] + [str(Path(p).parent) for p in (jq, git)]
+    repo = Repo(tmp_path / "repo", os.pathsep.join(dict.fromkeys(dirs + ["/usr/bin", "/bin"])))
+    repo.env["STUB_ARGS"] = str(tmp_path / "stub-args")
+    return repo
+
+
+def _stub_args(repo: Repo) -> list[str] | None:
+    path = Path(repo.env["STUB_ARGS"])
+    return path.read_text().splitlines() if path.exists() else None
+
+
+def _log_opts(repo: Repo) -> str | None:
+    args = _stub_args(repo)
+    assert args is not None, "the scanner was not called"
+    return args[args.index("--log-opts") + 1] if "--log-opts" in args else None
+
+
+def _branch_off(repo: Repo, commits: int) -> tuple[str, str]:
+    """Mark HEAD as origin/main, then add COMMITS clean commits; return (base, head)."""
+    base = repo.rev()
+    repo.git("update-ref", ORIGIN_MAIN, base)
+    for i in range(commits):
+        repo.commit(f"change/{i}.txt", f"change {i}\n", f"change {i}")
+    return base, repo.rev()
+
+
+class TestScanScopeSelection:
+    """Which commits the scan step hands to gitleaks, and what fails the job."""
+
+    def test_pull_request_scans_only_its_own_commits(self, stub: Repo) -> None:
+        base, head = _branch_off(stub, 2)
+        rc, log = stub.run_step(event=_pr_event(base, head))
+        assert rc == 0
+        assert _log_opts(stub) == f"^{base} ^{ORIGIN_MAIN} {head}"
+        _expect(log, contains=("Scanning the 2 commit(s) of this pull_request range",))
+        assert "--exit-code" not in _stub_args(stub)
+
+    def test_merge_group_reads_its_full_base_ref(self, stub: Repo) -> None:
+        base, head = _branch_off(stub, 1)
+        rc, log = stub.run_step(event=_pr_event(base, head, ref="refs/heads/main", name="merge_group"))
+        assert rc == 0
+        assert _log_opts(stub) == f"^{base} ^{ORIGIN_MAIN} {head}"
+        _expect(log, contains=("Scanning the 1 commit(s) of this merge_group range",))
+
+    def test_a_finding_in_the_range_fails_even_when_history_is_report_only(self, stub: Repo) -> None:
+        base, head = _branch_off(stub, 1)
+        rc, log = stub.run_step(event={**_pr_event(base, head), "HISTORY_SCAN": "report", "STUB_RESULTS": "1"})
+        assert rc == 1
+        assert "--exit-code" not in _stub_args(stub)
+        _expect(log, lacks=("report only",))
+
+    def test_stale_base_does_not_rescan_the_base_branch(self, stub: Repo) -> None:
+        stale = stub.rev()
+        stub.commit("main/1.txt", "main 1\n", "main 1")
+        stub.commit("main/2.txt", "main 2\n", "main 2")
+        _, head = _branch_off(stub, 1)
+        rc, log = stub.run_step(event=_pr_event(stale, head))
+        assert rc == 0
+        _expect(log, contains=("Scanning the 1 commit(s)",))
+
+    def test_no_new_commits_passes_without_a_scan(self, stub: Repo) -> None:
+        base, _ = _branch_off(stub, 0)
+        rc, log = stub.run_step(event=_pr_event(base, base))
+        assert rc == 0
+        _expect(log, contains=("no new commits", "nothing to scan"))
+        assert _stub_args(stub) is None
+        assert not (stub.root / "gitleaks-results.sarif").exists()
+
+    def test_head_merged_into_base_passes_without_a_scan(self, stub: Repo) -> None:
+        old_head = stub.rev()
+        stub.commit("main/1.txt", "main 1\n", "main 1")
+        stub.git("update-ref", ORIGIN_MAIN, stub.rev())
+        rc, log = stub.run_step(event=_pr_event(stub.rev(), old_head))
+        assert rc == 0
+        _expect(log, contains=("nothing to scan",))
+        assert _stub_args(stub) is None
+
+    def test_head_missing_from_the_checkout_fails(self, stub: Repo) -> None:
+        base, _ = _branch_off(stub, 1)
+        rc, log = stub.run_step(event=_pr_event(base, ABSENT_SHA))
+        assert rc == 1
+        _expect(log, contains=("is not in the checkout",))
+        assert _stub_args(stub) is None
+
+    def test_malformed_or_empty_head_fails(self, stub: Repo) -> None:
+        base, _ = _branch_off(stub, 1)
+        for bad in ("", "HEAD", "--all"):
+            rc, log = stub.run_step(event=_pr_event(base, bad))
+            assert rc == 1, f"head {bad!r} was accepted"
+        assert _stub_args(stub) is None
+
+    def test_base_commit_missing_falls_back_to_the_base_branch(self, stub: Repo) -> None:
+        # The repository has no origin remote, so the fetch fails without a network.
+        _, head = _branch_off(stub, 1)
+        rc, log = stub.run_step(event=_pr_event(ABSENT_SHA, head))
+        assert rc == 0
+        _expect(log, contains=("could not be fetched", "Scanning the 1 commit(s)"))
+        assert _log_opts(stub) == f"^{ORIGIN_MAIN} {head}"
+
+    def test_no_base_at_all_fails(self, stub: Repo) -> None:
+        stub.commit("change/0.txt", "change\n", "change")
+        rc, log = stub.run_step(event=_pr_event(ABSENT_SHA, stub.rev()))
+        assert rc == 1
+        _expect(log, contains=("the range has no lower bound",))
+        assert _stub_args(stub) is None
+
+    def test_other_events_scan_full_history_and_enforce_by_default(self, stub: Repo) -> None:
+        for event in ({}, {"EVENT_NAME": "push"}, {"EVENT_NAME": "schedule"}):
+            rc, log = stub.run_step(event={**event, "STUB_RESULTS": "1"})
+            assert rc == 1
+            assert _log_opts(stub) is None
+            assert "--exit-code" not in _stub_args(stub)
+            _expect(log, contains=("Scanning full history; any finding fails the job.",))
+
+    def test_history_report_mode_passes_and_counts(self, stub: Repo) -> None:
+        rc, log = stub.run_step(event={"EVENT_NAME": "push", "HISTORY_SCAN": "report", "STUB_RESULTS": "3"})
+        assert rc == 0
+        args = _stub_args(stub)
+        assert args[args.index("--exit-code") + 1] == "0"
+        _expect(log, contains=("3 finding(s) in full history",))
+
+    def test_history_report_mode_still_fails_on_a_scanner_error(self, stub: Repo) -> None:
+        rc, _ = stub.run_step(event={"EVENT_NAME": "schedule", "HISTORY_SCAN": "report", "STUB_FAIL": "1"})
+        assert rc != 0
+
+    def test_unknown_history_scan_value_fails(self, stub: Repo) -> None:
+        rc, log = stub.run_step(event={"EVENT_NAME": "push", "HISTORY_SCAN": "off"})
+        assert rc == 1
+        _expect(log, contains=("history-scan must be 'enforce' or 'report'",))
+        assert _stub_args(stub) is None
+
+
+class TestPullRequestRange:
+    """The range scan with the real binary: new findings fail, history does not."""
+
+    def test_new_finding_in_the_range_fails_and_is_redacted(self, repo: Repo) -> None:
+        base, _ = _branch_off(repo, 0)
+        values = repo.plant_aws_pair("config/credentials")
+        rc, log = repo.run_step(event=_pr_event(base, repo.rev()))
+        assert rc == 1
+        _expect(log, contains=("Scanning the 1 commit(s)", "leaks found: 2"), values_absent=values)
+        _expect(repo.sarif(), what="SARIF report", contains=("REDACTED",), values_absent=values)
+
+    def test_historical_finding_outside_the_range_passes(self, repo: Repo) -> None:
+        values = repo.plant_aws_pair("config/credentials")
+        base, head = _branch_off(repo, 1)
+        rc, log = repo.run_step(event=_pr_event(base, head))
+        assert rc == 0
+        _expect(log, contains=("no leaks found",), values_absent=values)
+        # Control: the same repository fails a full-history scan.
+        rc, log = repo.run_step()
+        assert rc == 1
+        _expect(log, contains=("leaks found: 2",), values_absent=values)
+
+    def test_history_report_mode_lists_and_passes(self, repo: Repo) -> None:
+        values = repo.plant_aws_pair("config/credentials")
+        rc, log = repo.run_step(event={"EVENT_NAME": "schedule", "HISTORY_SCAN": "report"})
+        assert rc == 0
+        _expect(log, contains=("2 finding(s) in full history", "config/credentials:2"), values_absent=values)
+        assert len(repo.sarif_results()) == 2
+        _expect(repo.sarif(), what="SARIF report", contains=("REDACTED",), values_absent=values)
