@@ -113,6 +113,10 @@ on:
         description: 'Integration test timeout in seconds'
         type: number
         default: 300
+      package_fetch_role:
+        description: 'Optional package-fetch-only AWS role for lint, spec-check, convention-check and integration. Empty keeps today''s roles. When set it must end in -package-fetch; those jobs then ask for an 1800 s session and a CodeArtifact token that ends with the session.'
+        type: string
+        default: ''
       semgrep_config:
         description: 'Semgrep config path (empty string to skip)'
         type: string
@@ -1029,14 +1033,44 @@ jobs:
         with:
           python-version: ${{ inputs.python_version }}
 
+      - name: Refuse a package_fetch_role outside the allow-list
+        if: ${{ inputs.package_fetch_role != '' }}
+        env:
+          PACKAGE_FETCH_ROLE: ${{ inputs.package_fetch_role }}
+        run: |
+          # R18 (T6): package_fetch_role may only name a role whose name ends in
+          # -package-fetch (no path, no other role). The value is read through env,
+          # never interpolated into this script, and never echoed.
+          if [ -n "$PACKAGE_FETCH_ROLE" ] && ! [[ "$PACKAGE_FETCH_ROLE" =~ ^[A-Za-z0-9+=,.@_-]+-package-fetch$ ]]; then
+            echo "::error::package_fetch_role must be empty or name a role ending in -package-fetch; refusing to assume it"
+            exit 1
+          fi
+          echo "package_fetch_role is empty or on the allow-list"
+
       - name: Configure AWS credentials (OIDC)
+        if: ${{ inputs.package_fetch_role == '' }}
         uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0 (node24)
         with:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/github-actions-ci-read
           aws-region: us-east-1
 
+      # R18 (N61-1): the package-fetch path, only when package_fetch_role is set.
+      # The allow-list step above has already refused any other value. Step A
+      # above is main's step unchanged, for every caller that leaves it empty.
+      - name: Configure AWS credentials (OIDC, package-fetch role)
+        if: ${{ inputs.package_fetch_role != '' }}
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0 (node24)
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/${{ inputs.package_fetch_role }}
+          aws-region: us-east-1
+          role-duration-seconds: 1800
+          mask-aws-account-id: true
+          role-session-name: package-fetch-lint-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Get CodeArtifact auth token
         id: codeartifact
+        env:
+          PACKAGE_FETCH_ROLE: ${{ inputs.package_fetch_role }}
         run: |
           # Retry the token fetch (CodeArtifact connect-timeout flake class, FINDING-3):
           # a bare `aws codeartifact get-authorization-token` with no retry/timeouts
@@ -1046,10 +1080,18 @@ jobs:
           # guard (not `TOKEN=$(...)` bare) keeps the loop alive under `set -e`; a
           # final non-empty assertion HARD-FAILS so a genuinely unreachable
           # CodeArtifact still blocks (the retry hides transient flakes, not outages).
+          # R18 (design r2 D2): with a package-fetch role the token ends with the
+          # role session (--duration-seconds 0) instead of the CLI's 12 h default.
+          # Empty package_fetch_role: no extra argument, so the call is today's.
+          DURATION_ARGS=()
+          if [ -n "$PACKAGE_FETCH_ROLE" ]; then
+            DURATION_ARGS=(--duration-seconds 0)
+          fi
           TOKEN=""
           for attempt in 1 2 3; do
             if TOKEN=$(aws codeartifact get-authorization-token \
               --domain autom8y \
+              "${DURATION_ARGS[@]}" \
               --query authorizationToken \
               --output text \
               --cli-connect-timeout 15 \
@@ -2600,7 +2642,22 @@ jobs:
         with:
           python-version: ${{ inputs.python_version }}
 
+      - name: Refuse a package_fetch_role outside the allow-list
+        if: ${{ inputs.package_fetch_role != '' }}
+        env:
+          PACKAGE_FETCH_ROLE: ${{ inputs.package_fetch_role }}
+        run: |
+          # R18 (T6): package_fetch_role may only name a role whose name ends in
+          # -package-fetch (no path, no other role). The value is read through env,
+          # never interpolated into this script, and never echoed.
+          if [ -n "$PACKAGE_FETCH_ROLE" ] && ! [[ "$PACKAGE_FETCH_ROLE" =~ ^[A-Za-z0-9+=,.@_-]+-package-fetch$ ]]; then
+            echo "::error::package_fetch_role must be empty or name a role ending in -package-fetch; refusing to assume it"
+            exit 1
+          fi
+          echo "package_fetch_role is empty or on the allow-list"
+
       - name: Configure AWS credentials (OIDC)
+        if: ${{ inputs.package_fetch_role == '' }}
         uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0 (node24)
         with:
           # Integration stays on github-actions-deploy (S-122 S2): its pytest run
@@ -2612,8 +2669,26 @@ jobs:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/github-actions-deploy
           aws-region: us-east-1
 
+      # R18 (N61-1): the package-fetch path, only when package_fetch_role is set.
+      # The allow-list step above has already refused any other value. Step A
+      # above is main's step unchanged, for every caller that leaves it empty.
+      # A caller whose integration tests need only package fetch sets
+      # package_fetch_role (R18; autom8y-data), so deploy credentials leave the
+      # pytest environment. Step A above keeps every other caller on deploy.
+      - name: Configure AWS credentials (OIDC, package-fetch role)
+        if: ${{ inputs.package_fetch_role != '' }}
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0 (node24)
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/${{ inputs.package_fetch_role }}
+          aws-region: us-east-1
+          role-duration-seconds: 1800
+          mask-aws-account-id: true
+          role-session-name: package-fetch-integration-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Get CodeArtifact auth token
         id: codeartifact
+        env:
+          PACKAGE_FETCH_ROLE: ${{ inputs.package_fetch_role }}
         run: |
           # Retry the token fetch (CodeArtifact connect-timeout flake class, FINDING-3):
           # a bare `aws codeartifact get-authorization-token` with no retry/timeouts
@@ -2623,10 +2698,18 @@ jobs:
           # guard (not `TOKEN=$(...)` bare) keeps the loop alive under `set -e`; a
           # final non-empty assertion HARD-FAILS so a genuinely unreachable
           # CodeArtifact still blocks (the retry hides transient flakes, not outages).
+          # R18 (design r2 D2): with a package-fetch role the token ends with the
+          # role session (--duration-seconds 0) instead of the CLI's 12 h default.
+          # Empty package_fetch_role: no extra argument, so the call is today's.
+          DURATION_ARGS=()
+          if [ -n "$PACKAGE_FETCH_ROLE" ]; then
+            DURATION_ARGS=(--duration-seconds 0)
+          fi
           TOKEN=""
           for attempt in 1 2 3; do
             if TOKEN=$(aws codeartifact get-authorization-token \
               --domain autom8y \
+              "${DURATION_ARGS[@]}" \
               --query authorizationToken \
               --output text \
               --cli-connect-timeout 15 \
@@ -2881,14 +2964,44 @@ jobs:
         with:
           python-version: ${{ inputs.python_version }}
 
+      - name: Refuse a package_fetch_role outside the allow-list
+        if: ${{ inputs.package_fetch_role != '' }}
+        env:
+          PACKAGE_FETCH_ROLE: ${{ inputs.package_fetch_role }}
+        run: |
+          # R18 (T6): package_fetch_role may only name a role whose name ends in
+          # -package-fetch (no path, no other role). The value is read through env,
+          # never interpolated into this script, and never echoed.
+          if [ -n "$PACKAGE_FETCH_ROLE" ] && ! [[ "$PACKAGE_FETCH_ROLE" =~ ^[A-Za-z0-9+=,.@_-]+-package-fetch$ ]]; then
+            echo "::error::package_fetch_role must be empty or name a role ending in -package-fetch; refusing to assume it"
+            exit 1
+          fi
+          echo "package_fetch_role is empty or on the allow-list"
+
       - name: Configure AWS credentials (OIDC)
+        if: ${{ inputs.package_fetch_role == '' }}
         uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0 (node24)
         with:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/github-actions-ci-read
           aws-region: us-east-1
 
+      # R18 (N61-1): the package-fetch path, only when package_fetch_role is set.
+      # The allow-list step above has already refused any other value. Step A
+      # above is main's step unchanged, for every caller that leaves it empty.
+      - name: Configure AWS credentials (OIDC, package-fetch role)
+        if: ${{ inputs.package_fetch_role != '' }}
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0 (node24)
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/${{ inputs.package_fetch_role }}
+          aws-region: us-east-1
+          role-duration-seconds: 1800
+          mask-aws-account-id: true
+          role-session-name: package-fetch-convention-check-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Get CodeArtifact auth token
         id: codeartifact
+        env:
+          PACKAGE_FETCH_ROLE: ${{ inputs.package_fetch_role }}
         run: |
           # Retry the token fetch (CodeArtifact connect-timeout flake class, FINDING-3):
           # a bare `aws codeartifact get-authorization-token` with no retry/timeouts
@@ -2898,10 +3011,18 @@ jobs:
           # guard (not `TOKEN=$(...)` bare) keeps the loop alive under `set -e`; a
           # final non-empty assertion HARD-FAILS so a genuinely unreachable
           # CodeArtifact still blocks (the retry hides transient flakes, not outages).
+          # R18 (design r2 D2): with a package-fetch role the token ends with the
+          # role session (--duration-seconds 0) instead of the CLI's 12 h default.
+          # Empty package_fetch_role: no extra argument, so the call is today's.
+          DURATION_ARGS=()
+          if [ -n "$PACKAGE_FETCH_ROLE" ]; then
+            DURATION_ARGS=(--duration-seconds 0)
+          fi
           TOKEN=""
           for attempt in 1 2 3; do
             if TOKEN=$(aws codeartifact get-authorization-token \
               --domain autom8y \
+              "${DURATION_ARGS[@]}" \
               --query authorizationToken \
               --output text \
               --cli-connect-timeout 15 \
@@ -3276,14 +3397,44 @@ jobs:
           prune-cache: ${{ !(inputs.retain_prebuilt_wheels && contains(fromJSON('["autom8y/autom8y-data","autom8y/autom8y-ads","autom8y/autom8y-sms","autom8y/autom8y-scheduling"]'), github.repository) && github.event.repository.private) }}
           save-cache: ${{ !(inputs.retain_prebuilt_wheels && contains(fromJSON('["autom8y/autom8y-data","autom8y/autom8y-ads","autom8y/autom8y-sms","autom8y/autom8y-scheduling"]'), github.repository) && github.event.repository.private) || (inputs.retain_prebuilt_wheels && contains(fromJSON('["autom8y/autom8y-data","autom8y/autom8y-ads","autom8y/autom8y-sms","autom8y/autom8y-scheduling"]'), github.repository) && github.event.repository.private && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
 
+      - name: Refuse a package_fetch_role outside the allow-list
+        if: ${{ inputs.package_fetch_role != '' }}
+        env:
+          PACKAGE_FETCH_ROLE: ${{ inputs.package_fetch_role }}
+        run: |
+          # R18 (T6): package_fetch_role may only name a role whose name ends in
+          # -package-fetch (no path, no other role). The value is read through env,
+          # never interpolated into this script, and never echoed.
+          if [ -n "$PACKAGE_FETCH_ROLE" ] && ! [[ "$PACKAGE_FETCH_ROLE" =~ ^[A-Za-z0-9+=,.@_-]+-package-fetch$ ]]; then
+            echo "::error::package_fetch_role must be empty or name a role ending in -package-fetch; refusing to assume it"
+            exit 1
+          fi
+          echo "package_fetch_role is empty or on the allow-list"
+
       - name: Configure AWS credentials (OIDC)
+        if: ${{ inputs.package_fetch_role == '' }}
         uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0 (node24)
         with:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/github-actions-ci-read
           aws-region: us-east-1
 
+      # R18 (N61-1): the package-fetch path, only when package_fetch_role is set.
+      # The allow-list step above has already refused any other value. Step A
+      # above is main's step unchanged, for every caller that leaves it empty.
+      - name: Configure AWS credentials (OIDC, package-fetch role)
+        if: ${{ inputs.package_fetch_role != '' }}
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0 (node24)
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/${{ inputs.package_fetch_role }}
+          aws-region: us-east-1
+          role-duration-seconds: 1800
+          mask-aws-account-id: true
+          role-session-name: package-fetch-spec-check-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Get CodeArtifact auth token
         id: codeartifact
+        env:
+          PACKAGE_FETCH_ROLE: ${{ inputs.package_fetch_role }}
         run: |
           # Retry the token fetch (CodeArtifact connect-timeout flake class, FINDING-3):
           # a bare `aws codeartifact get-authorization-token` with no retry/timeouts
@@ -3293,10 +3444,18 @@ jobs:
           # guard (not `TOKEN=$(...)` bare) keeps the loop alive under `set -e`; a
           # final non-empty assertion HARD-FAILS so a genuinely unreachable
           # CodeArtifact still blocks (the retry hides transient flakes, not outages).
+          # R18 (design r2 D2): with a package-fetch role the token ends with the
+          # role session (--duration-seconds 0) instead of the CLI's 12 h default.
+          # Empty package_fetch_role: no extra argument, so the call is today's.
+          DURATION_ARGS=()
+          if [ -n "$PACKAGE_FETCH_ROLE" ]; then
+            DURATION_ARGS=(--duration-seconds 0)
+          fi
           TOKEN=""
           for attempt in 1 2 3; do
             if TOKEN=$(aws codeartifact get-authorization-token \
               --domain autom8y \
+              "${DURATION_ARGS[@]}" \
               --query authorizationToken \
               --output text \
               --cli-connect-timeout 15 \
