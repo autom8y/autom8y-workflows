@@ -1589,7 +1589,7 @@ class WorkflowWiring(unittest.TestCase):
         self.assertIn("        shard: ${{ fromJson(needs.matrix-prep.outputs.shard_list || '[1]') }}", test_job)
 
     # The jobs that name the App pair today. A change that adds or removes one updates this set.
-    PAIR_JOBS = ("candidate-wheel", "integration", "spectral-validation", "semantic-score", "trivy-gate")
+    PAIR_JOBS = ("candidate-wheel", "spectral-validation", "semantic-score", "trivy-gate")
 
     # The test job's whole runs-on (H14 / F-B): pull_request only, single label (no fromJSON array
     # branch). Every non-pull_request event falls back to runner_size regardless of test_runs_on.
