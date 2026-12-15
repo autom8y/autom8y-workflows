@@ -2612,18 +2612,12 @@ jobs:
           fi
           echo "lock-sources succeeded"
 
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0 (node24)
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: autom8y
-          repositories: ${{ github.event.repository.name }}
-
+      # C3: the checkout is of the caller's own repository only, so it uses the
+      # job's own GitHub login (contents: read, from this job's permissions), the
+      # same way lint, test and convention-check check out. No GitHub App login is
+      # minted in this job.
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
         with:
-          token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
