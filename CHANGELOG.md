@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Gitleaks scans a pull request's own commits, and fails on them.**
+  `security-gitleaks.yml` now scans only the change's commits on `pull_request` and
+  `merge_group` (`git log <head> ^origin/<base branch>` through `--log-opts`; the event's
+  base commit bounds the range only when the base branch ref is missing, since a base commit
+  off the base branch would hide commits that land), so a finding already in the base
+  history no longer reds every pull request, and a new finding in the change always fails
+  the job. A head commit missing from the checkout, or a range with no base at all, fails
+  the job; a range with no new commits passes with a notice. Every other event still scans full history. New input `history-scan`
+  (`enforce`, the default and today's behavior, or `report`): `report` lists full-history
+  findings and passes, for a repository whose history findings are triaged elsewhere.
+  `--redact` is unchanged on every scan. Callers pinned to an older sha are unaffected
+  until they bump the pin; this repository's own `gitleaks.yml` calls it by path and takes
+  it at once.
+
 ### Fixed
 - **Consumer gate tests the candidate, and proves it** (S-126). On a consumer-gate run, a
   plain `uv run` re-synced the environment to the satellite's `uv.lock` after the candidate
