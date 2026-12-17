@@ -52,36 +52,46 @@ R5 (No credential on a runner that is not provably GitHub-hosted):
   canonical name only by case (`Jobs:`, `ID-TOKEN`) is a harness error.
   An OWNED job may hold none of these key classes:
     oidc         id-token: write at job level, or inherited from the workflow
-                 level (write-all and an explicit null included);
+                 level (write-all and an explicit null included), or, for a
+                 job that sets none in a called workflow, from a caller in the
+                 same repository;
     store        any stored secret other than GITHUB_TOKEN, in the job or in
                  the workflow-level env, or a job-level secrets: map;
     inherit      secrets: inherit (no caller is exempt under R5);
     environment  a job environment:;
     app-pair     APP_ID / APP_PRIVATE_KEY;
-    deploy-role  github-actions-deploy.
+    deploy-role  github-actions-deploy, anywhere in a job that holds another
+                 class. Another role, or a role name held in a variable, is
+                 not recognized.
   Otherwise RED R5 OWNED-KEYED, naming file, job and key classes only, never a
   stored secret's name.
-  Admitted jobs: .github/owned-runner-admitted.yml may list jobs allowed to hold
-  named key classes. No file means no job is admitted. Each row has exactly:
+  Admitted jobs: .github/owned-runner-admitted.yml may list reviewed jobs. No
+  file means no job is admitted. One row admits one job:
       admitted:
-        - file: deploy.yml          # workflow file name
-          job: deploy               # job id
-          holds: [oidc]             # every key class the job holds, no more
-          owner: <who owns the job>
-          reviewer: <who reviewed it; not the owner>
-          date: 2026-01-31
-  A listed job passes R5, and R4 if it references A8_LAB_RUNNER, only while it
-  holds nothing beyond its row; it prints an ADMITTED line. R1 and R3 still
-  apply. A row that no longer matches its job (job missing, hosted, or not
-  holding a listed class) reads RED R5 ADMIT-STALE. A malformed file is a
-  harness error. The list records a review; it does not prove one happened.
+        - file: deploy.yml        # workflow file name
+          job: deploy             # job id
+          holds: [oidc]           # every key class the job holds, no more
+          runner: [self-hosted, example-group]  # the job's exact runs-on value
+          owner: example-owner          # the repository's owner
+          reviewer: example-reviewer    # who reviewed it; not the owner
+          date: 2026-01-31              # the day of that review
+  A job that calls another workflow has no runs-on. Its row gives calls: the
+  exact uses value (a remote one pinned to a 40-hex commit), and runner: a
+  mapping of the with: inputs that name a runner, left out when there are none.
+  A listed job passes R5 only while it matches its row: a class beyond the row
+  reads RED R5 OWNED-KEYED; a row that no longer matches its job reads RED R5
+  ADMIT-STALE, so remove the row when a job moves back to a hosted runner. R1,
+  R3 and R4 still apply. A malformed file is a harness error. Limits: a matrix
+  job's row admits every leg; a row fixes the runner's text, not the value of a
+  variable in it; a class is not a list of contents; and the file records a
+  review without proving one happened. A caller that filters on paths must
+  include this file, or removing a row runs no check.
   WARN lines leave the exit code unchanged:
     R5 OWNED-TOKEN  an OWNED job whose job token holds an explicit write scope
                     (write:<scope>), or that sets no permissions at job or
                     workflow level (default-token; not read for a
                     workflow_call-only workflow, whose callers' grant governs);
-    R5 OWNED-PRT    an OWNED job in a pull_request_target workflow;
-    R5 ADMITTED-PR  an admitted job in a workflow that pull requests trigger.
+    R5 OWNED-PRT    an OWNED job in a pull_request_target workflow.
   Not read here: a remote callee's own jobs, and a runner registered with a
   hosted label name (a server-side invariant: no owned runner carries one).
 
@@ -152,11 +162,35 @@ class HarnessError(Exception):
     """Unreadable input: the lint fails closed instead of giving a verdict."""
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that refuses repeated keys and merge keys, which hide content."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise yaml.YAMLError("merge key")
+            key = self.construct_object(key_node, deep=True)
+            try:
+                repeated = key in seen
+                seen.add(key)
+            except TypeError as exc:
+                raise yaml.YAMLError("unhashable key") from exc
+            if repeated:
+                raise yaml.YAMLError("repeated key")
+        return super().construct_mapping(node, deep=deep)
+
+
 def _load_yaml(path: Path) -> object:
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+        return yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
+    except (OSError, yaml.YAMLError, ValueError, RecursionError) as exc:
         raise HarnessError(f"cannot read {path.name}: {type(exc).__name__}") from exc
+
+
+def _plain(line: str) -> str:
+    """Escape control characters, so file text cannot start a new log line."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in line)
 
 
 def load_workflows(root: Path) -> dict[str, dict]:
@@ -196,6 +230,8 @@ def jobs_of(doc: dict, wf_name: str = "<workflow>") -> dict[str, dict]:
         raise HarnessError(f"{wf_name}: jobs must be a YAML mapping, got {type(raw).__name__}")
     out: dict[str, dict] = {}
     for k, v in raw.items():
+        if not isinstance(k, str):
+            raise HarnessError(f"{wf_name}: job id {k!r} is not read as text; rename it")
         if not isinstance(v, dict):
             raise HarnessError(f"{wf_name}: job {k!r} must be a YAML mapping")
         out[str(k)] = v
@@ -372,12 +408,8 @@ def _find_indirect_var_refs(wf: str, doc: dict) -> list[str]:
     return red
 
 
-def lint_workflows(
-    workflows: dict[str, dict],
-    admitted: dict[tuple[str, str], frozenset[str]] | None = None,
-) -> tuple[list[str], list[str], list[str], int, int]:
+def lint_workflows(workflows: dict[str, dict]) -> tuple[list[str], list[str], list[str], int, int]:
     """Return (r1_red, r3_red, r4_red, moved_count, keyed_moved_count)."""
-    admitted = admitted or {}
     r1_red: list[str] = []
     r3_red: list[str] = []
     r4_red: list[str] = []
@@ -409,8 +441,7 @@ def lint_workflows(
 
             with_keys = [loc.split(".", 1)[1] for loc, _, _ in refs if loc.startswith("with.")]
             bad_keys = _job_disallowed_keys(doc, job, with_keys)
-            row = admitted.get((wf, job_id))
-            if bad_keys and not (row and row.issuperset(_owned_key_classes(doc, job))):
+            if bad_keys:
                 r4_red.append(
                     f"R4 KEYED-JOB {wf}:{job_id}: references {VAR} while holding {', '.join(bad_keys)}"
                 )
@@ -577,10 +608,7 @@ def _job_owned(workflows: dict[str, dict], job: dict, resolve_input, depth: int)
     if not SHARED_REUSABLE_RE.match(uses):
         return True  # a remote callee whose runners are not read here
     for key, val in with_map.items():
-        names_runner = bool(RUNNER_KEY_RE.search(str(key))) or bool(
-            RUNNER_HINT_RE.search(json.dumps(val, default=str))
-        )
-        if names_runner and not (_literal_hosted(val) or val == ""):
+        if _names_runner(key, val) and not (_literal_hosted(val) or val == ""):
             return True
     return False
 
@@ -621,9 +649,38 @@ def _check_key_case(workflows: dict[str, dict]) -> None:
             raise HarnessError(f"{wf}: key {bad!r} differs from its canonical name only by case")
 
 
-def _owned_key_classes(doc: dict, job: dict) -> list[str]:
+def _inherits_oidc(
+    workflows: dict[str, dict], wf: str, job: dict, seen: frozenset[str] = frozenset()
+) -> bool:
+    """A job that sets no permissions in a called workflow takes its caller's grant."""
+    doc = workflows[wf]
+    if "permissions" in job or "permissions" in doc or wf in seen:
+        return False
+    for cwf, cdoc in workflows.items():
+        for cjob in jobs_of(cdoc, cwf).values():
+            if cjob.get("uses") == LOCAL_CALL_PREFIX + wf and (
+                id_token_write(cdoc, cjob) or _inherits_oidc(workflows, cwf, cjob, seen | {wf})
+            ):
+                return True
+    return False
+
+
+def _strings(node: object):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _strings(v)
+    elif isinstance(node, str):
+        yield node
+
+
+def _owned_key_classes(workflows: dict[str, dict], wf: str, job: dict) -> list[str]:
+    doc = workflows[wf]
     classes: set[str] = set()
-    if id_token_write(doc, job):
+    if id_token_write(doc, job) or _inherits_oidc(workflows, wf, job):
         classes.add("oidc")
     if "permissions" not in job and "permissions" in doc and doc["permissions"] is None:
         classes.add("oidc")  # an explicit null at workflow level fails closed
@@ -642,6 +699,8 @@ def _owned_key_classes(doc: dict, job: dict) -> list[str]:
             for m in STORE_RE.finditer(expr):
                 if (m.group("name") or "").upper() != JOB_TOKEN:
                     classes.add("store")
+    if classes and any(DEPLOY_ROLE_RE.search(t) for t in _strings([job, wf_env])):
+        classes.add("deploy-role")
     return sorted(classes)
 
 
@@ -661,88 +720,106 @@ def _token_warnings(doc: dict, job: dict) -> list[str]:
 
 ADMIT_REL = ".github/owned-runner-admitted.yml"
 KEY_CLASSES = frozenset({"oidc", "store", "inherit", "environment", "app-pair", "deploy-role"})
-_ADMIT_TEXT_KEYS = ("file", "job", "owner", "reviewer")
-_ADMIT_KEYS = frozenset({*_ADMIT_TEXT_KEYS, "holds", "date"})
+_ROW_KEYS = frozenset({"file", "job", "holds", "owner", "reviewer", "date"})
+_ROUTE_KEYS = frozenset({"runner", "calls"})
+_ROW_FILE_RE = re.compile(r"[A-Za-z0-9_.-]+\.ya?ml")
+_ROW_JOB_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+_ROW_CALLS_RE = re.compile(r"\./\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml|[^\s@]+@[0-9a-f]{40}")
 
 
-def _is_date(value: object) -> bool:
-    if isinstance(value, datetime.datetime):
-        return False
-    if isinstance(value, datetime.date):
-        return True  # PyYAML reads a bare 2026-01-31 as a date
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-        return False
-    try:
-        datetime.date.fromisoformat(value)
-    except ValueError:
-        return False
-    return True
+def _row_fault(row: object) -> str | None:
+    """Why a row of the admitted-jobs list is malformed, or None."""
+    if not isinstance(row, dict) or not _ROW_KEYS <= set(row) <= _ROW_KEYS | _ROUTE_KEYS:
+        return f"needs {', '.join(sorted(_ROW_KEYS))}, and runner or calls, and nothing else"
+    if not _ROUTE_KEYS & set(row):
+        return "needs runner, or calls for a job that calls a workflow"
+    for key, form in (("file", _ROW_FILE_RE), ("job", _ROW_JOB_RE), ("calls", _ROW_CALLS_RE)):
+        if key in row and not (isinstance(row[key], str) and form.fullmatch(row[key])):
+            return f"{key} is not in the expected form"
+    if "runner" in row and not row["runner"]:
+        return "runner is empty"
+    for key in ("owner", "reviewer"):
+        if not isinstance(row[key], str) or not row[key].strip():
+            return f"{key} must be non-empty text"
+    if row["owner"].strip().casefold() == row["reviewer"].strip().casefold():
+        return "owner and reviewer must differ"
+    if type(row["date"]) is not datetime.date:
+        return "date must be a bare YYYY-MM-DD"
+    holds = row["holds"]
+    if not isinstance(holds, list) or not holds or not all(
+        isinstance(h, str) and h in KEY_CLASSES for h in holds
+    ):
+        return f"holds must list key classes, from {', '.join(sorted(KEY_CLASSES))}"
+    return None
 
 
-def load_admitted(root: Path) -> dict[tuple[str, str], frozenset[str]]:
-    """Map (workflow file, job id) to the key classes it may hold. Fails closed."""
+def load_admitted(root: Path) -> dict[tuple[str, str], dict]:
+    """Map (workflow file, job id) to its row. Fails closed on any fault."""
     path = root / ADMIT_REL
+    if path.is_symlink():
+        raise HarnessError(f"{path.name}: must be a regular file, not a link")
     if not path.exists():
         return {}
     doc = _load_yaml(path)
     if not isinstance(doc, dict) or set(doc) != {"admitted"} or not isinstance(doc["admitted"], list):
         raise HarnessError(f"{path.name}: must hold one key, admitted, with a list of rows")
-    out: dict[tuple[str, str], frozenset[str]] = {}
+    out: dict[tuple[str, str], dict] = {}
     for n, row in enumerate(doc["admitted"], 1):
-        where = f"{path.name} row {n}"
-        if not isinstance(row, dict) or set(row) != _ADMIT_KEYS:
-            raise HarnessError(f"{where}: needs exactly {', '.join(sorted(_ADMIT_KEYS))}")
-        for key in _ADMIT_TEXT_KEYS:
-            if not isinstance(row[key], str) or not row[key].strip():
-                raise HarnessError(f"{where}: {key} must be non-empty text")
-        if row["owner"].strip().casefold() == row["reviewer"].strip().casefold():
-            raise HarnessError(f"{where}: owner and reviewer must differ")
-        if not _is_date(row["date"]):
-            raise HarnessError(f"{where}: date must be YYYY-MM-DD")
-        holds = row["holds"]
-        if (
-            not isinstance(holds, list)
-            or not holds
-            or not all(isinstance(h, str) and h in KEY_CLASSES for h in holds)
-            or len(set(holds)) != len(holds)
-        ):
-            raise HarnessError(f"{where}: holds must list key classes once each, from "
-                               f"{', '.join(sorted(KEY_CLASSES))}")
-        where_job = (row["file"], row["job"])
-        if where_job in out:
-            raise HarnessError(f"{where}: repeats an earlier row's file and job")
-        out[where_job] = frozenset(holds)
+        fault = _row_fault(row)
+        if fault is None and (row["file"], row["job"]) in out:
+            fault = "repeats an earlier row's file and job"
+        if fault:
+            raise HarnessError(f"{path.name} row {n}: {fault}")
+        out[(row["file"], row["job"])] = row
     return out
 
 
+def _names_runner(key: object, val: object) -> bool:
+    return bool(RUNNER_KEY_RE.search(str(key))) or bool(
+        RUNNER_HINT_RE.search(json.dumps(val, default=str))
+    )
+
+
+def _job_route(job: dict) -> dict:
+    """The runner and calls fields a row must carry to match this job."""
+    if "runs-on" in job:
+        return {"runner": job["runs-on"]}
+    route: dict = {"calls": job.get("uses")}
+    inputs = {k: v for k, v in _with_map(job).items() if _names_runner(k, v)}
+    if inputs:
+        route["runner"] = inputs
+    return route
+
+
 def lint_admitted(
-    workflows: dict[str, dict], admitted: dict[tuple[str, str], frozenset[str]]
+    workflows: dict[str, dict], admitted: dict[tuple[str, str], dict]
 ) -> tuple[list[str], list[str]]:
     """Return (stale_red, admitted_lines) for the rows of the admitted-jobs list."""
     red: list[str] = []
     lines: list[str] = []
     for (wf, job_id), row in sorted(admitted.items()):
-        where = f"{wf}:{job_id}"
-        doc = workflows.get(wf)
-        job = jobs_of(doc, wf).get(job_id) if doc is not None else None
+        job = jobs_of(workflows[wf], wf).get(job_id) if wf in workflows else None
+        stale = None
         if job is None:
-            red.append(f"R5 ADMIT-STALE {where}: no such job; remove the row")
-            continue
-        if not _top_job_owned(workflows, job):
-            red.append(f"R5 ADMIT-STALE {where}: the job is GitHub-hosted; remove the row")
-            continue
-        held = set(_owned_key_classes(doc, job))
-        if row - held:
-            red.append(f"R5 ADMIT-STALE {where}: lists {', '.join(sorted(row - held))}, "
-                       f"which the job does not hold")
-        elif held == row:
-            lines.append(f"R5 {where}: holds {', '.join(sorted(row))}")
+            stale = "no such job; remove the row"
+        elif not _top_job_owned(workflows, job):
+            stale = "the job is GitHub-hosted; remove the row"
+        elif _job_route(job) != {k: row[k] for k in _ROUTE_KEYS if k in row}:
+            stale = "the job's runner or called workflow differs from the row; review it again"
+        else:
+            held = set(_owned_key_classes(workflows, wf, job))
+            unheld = set(row["holds"]) - held
+            if unheld:
+                stale = f"the job does not hold {', '.join(sorted(unheld))}"
+            elif held == set(row["holds"]):
+                lines.append(f"R5 {wf}:{job_id}: holds {', '.join(sorted(held))}")
+        if stale:
+            red.append(f"R5 ADMIT-STALE {wf}:{job_id}: {stale}")
     return red, lines
 
 
 def lint_owned(
-    workflows: dict[str, dict],
-    admitted: dict[tuple[str, str], frozenset[str]] | None = None,
+    workflows: dict[str, dict], admitted: dict[tuple[str, str], dict] | None = None
 ) -> tuple[list[str], list[str], int]:
     """Return (r5_red, r5_warn, owned_count)."""
     _check_key_case(workflows)
@@ -757,15 +834,13 @@ def lint_owned(
                 continue
             owned += 1
             row = admitted.get((wf, job_id))
-            classes = [c for c in _owned_key_classes(doc, job) if c not in (row or ())]
+            listed = row["holds"] if row else []
+            classes = [c for c in _owned_key_classes(workflows, wf, job) if c not in listed]
             if classes:
                 red.append(
                     f"R5 OWNED-KEYED {wf}:{job_id}: a job not provably on a GitHub-hosted "
-                    f"runner holds {', '.join(classes)}"
-                    + (" beyond its admitted row" if row else "")
+                    f"runner holds {', '.join(classes)}" + (" beyond its admitted row" if row else "")
                 )
-            if row and {PR_EVENT, PRT_EVENT} & set(_event_names(doc)):
-                warn.append(f"R5 ADMITTED-PR {wf}:{job_id}: pull requests trigger this admitted job's workflow")
             token = _token_warnings(doc, job)
             if token:
                 warn.append(f"R5 OWNED-TOKEN {wf}:{job_id}: {', '.join(token)}")
@@ -777,13 +852,13 @@ def lint_owned(
 def run(root: Path, report: bool = False, out=sys.stdout) -> int:
     try:
         workflows = load_workflows(root)
+        r1, r3, r4, moved, keyed = lint_workflows(workflows)
         admitted = load_admitted(root)
-        r1, r3, r4, moved, keyed = lint_workflows(workflows, admitted)
         r5, warns, owned = lint_owned(workflows, admitted)
         stale, admitted_lines = lint_admitted(workflows, admitted)
         r5 += stale
     except HarnessError as exc:
-        print(f"HARNESS: {exc}", file=out)
+        print(_plain(f"HARNESS: {exc}"), file=out)
         return 2
 
     if report:
@@ -794,11 +869,11 @@ def run(root: Path, report: bool = False, out=sys.stdout) -> int:
             file=out,
         )
     for line in r1 + r3 + r4 + r5:
-        print(f"RED {line}", file=out)
+        print(_plain(f"RED {line}"), file=out)
     for line in admitted_lines:
-        print(f"ADMITTED {line}", file=out)
+        print(_plain(f"ADMITTED {line}"), file=out)
     for line in warns:
-        print(f"WARN {line}", file=out)
+        print(_plain(f"WARN {line}"), file=out)
 
     summary = (
         f"moved jobs {moved}, keyed moved jobs {keyed}, owned jobs {owned}, "

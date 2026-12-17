@@ -4,6 +4,7 @@ and .github/workflows/security-lab-runner-lint.yml).
 
 from __future__ import annotations
 
+import datetime
 import importlib.util
 import io
 import re
@@ -720,58 +721,58 @@ class TestRuleR5:
 
 
 ADMIT_REL = ".github/owned-runner-admitted.yml"
+REMOTE_CALL = "some-org/some-repo/.github/workflows/deploy.yml@" + "a" * 40
+LOCAL_CALL = "./.github/workflows/callee.yml"
 
 
 def _row(**over: object) -> dict:
+    """A valid row for deploy.yml:deploy; a None value drops the field."""
     row = {
         "file": "deploy.yml",
         "job": "deploy",
         "holds": ["oidc"],
+        "runner": "self-hosted",
         "owner": "team-a",
         "reviewer": "team-b",
-        "date": "2026-01-31",
+        "date": datetime.date(2026, 1, 31),
+        **over,
     }
-    row.update(over)
     return {k: v for k, v in row.items() if v is not None}
 
 
+def _lint(tmp_path: Path, files: dict[str, str], rows: object = None, raw: str | None = None) -> tuple[int, str]:
+    root = _write_repo(tmp_path, files)
+    if rows is not None or raw is not None:
+        text = raw if raw is not None else yaml.safe_dump({"admitted": rows})
+        (root / ADMIT_REL).write_text(text, encoding="utf-8")
+    out = io.StringIO()
+    return lint.run(root, out=out), out.getvalue()
+
+
+def _deploy(runs_on: object = "self-hosted", **job: object) -> dict[str, str]:
+    job.setdefault("permissions", OIDC)
+    return {"deploy.yml": _wf({"deploy": _job(runs_on, **job)}, on="push")}
+
+
 class TestAdmittedJobs:
-    """The admitted-jobs list lets a reviewed job hold exactly its listed key classes."""
-
-    OIDC = {"id-token": "write", "contents": "read"}
-
-    def _lint(self, tmp_path: Path, rows: object, on: object = "push", raw: str | None = None,
-              runs_on: object = "self-hosted", **job: object) -> tuple[int, str]:
-        job.setdefault("permissions", self.OIDC)
-        root = _write_repo(tmp_path, {"deploy.yml": _wf({"deploy": _job(runs_on, **job)}, on=on)})
-        if rows is not None or raw is not None:
-            text = raw if raw is not None else yaml.safe_dump({"admitted": rows})
-            (root / ADMIT_REL).write_text(text, encoding="utf-8")
-        out = io.StringIO()
-        return lint.run(root, out=out), out.getvalue()
-
     def test_list_is_two_sided(self, tmp_path: Path) -> None:
-        for name, rows, code in (("none", None, 1), ("empty", [], 1), ("listed", [_row()], 0)):
-            got, out = self._lint(tmp_path / name, rows)
-            assert got == code, out
+        assert _lint(tmp_path / "none", _deploy())[0] == 1
+        assert _lint(tmp_path / "empty", _deploy(), [])[0] == 1
+        code, out = _lint(tmp_path / "listed", _deploy(), [_row()])
+        assert code == 0, out
         assert "ADMITTED R5 deploy.yml:deploy: holds oidc" in out
         assert "admitted jobs 1" in out
 
     def test_row_admits_only_its_own_job(self, tmp_path: Path) -> None:
-        keyed = _job("self-hosted", permissions=self.OIDC)
-        root = _write_repo(tmp_path, {
-            "deploy.yml": _wf({"deploy": keyed, "other": keyed}, on="push"),
-            "more.yml": _wf({"deploy": keyed}, on="push"),
-        })
-        (root / ADMIT_REL).write_text(yaml.safe_dump({"admitted": [_row()]}), encoding="utf-8")
-        out = io.StringIO()
-        assert lint.run(root, out=out) == 1
-        text = out.getvalue()
-        assert "OWNED-KEYED deploy.yml:other" in text and "OWNED-KEYED more.yml:deploy" in text
-        assert "OWNED-KEYED deploy.yml:deploy" not in text
+        keyed = _job("self-hosted", permissions=OIDC)
+        files = {"deploy.yml": _wf({"deploy": keyed, "other": keyed}), "more.yml": _wf({"deploy": keyed})}
+        code, out = _lint(tmp_path, files, [_row()])
+        assert code == 1
+        assert "OWNED-KEYED deploy.yml:other" in out and "OWNED-KEYED more.yml:deploy" in out
+        assert "OWNED-KEYED deploy.yml:deploy" not in out
 
     def test_key_beyond_the_row_reads_red(self, tmp_path: Path) -> None:
-        code, out = self._lint(tmp_path, [_row()], environment="production")
+        code, out = _lint(tmp_path, _deploy(environment="production"), [_row()])
         assert code == 1
         assert "holds environment beyond its admitted row" in out
         assert "ADMITTED R5" not in out
@@ -782,67 +783,165 @@ class TestAdmittedJobs:
             (_row(job="gone"), {}),
             (_row(file="gone.yml"), {}),
             (_row(holds=["oidc", "store"]), {}),
-            (_row(), {"runs_on": "ubuntu-latest"}),
+            (_row(runner="ubuntu-latest"), {"runs_on": "ubuntu-latest"}),
             (_row(), {"permissions": {"contents": "read"}}),
+            (_row(), {"runs_on": "other-owned"}),
+            (_row(), {"runs_on": ["self-hosted"]}),
+            (_row(calls=REMOTE_CALL), {}),
         ],
     )
-    def test_stale_row_reads_red(self, tmp_path: Path, row: dict, job: dict) -> None:
-        code, out = self._lint(tmp_path, [row], **job)
+    def test_row_that_no_longer_matches_reads_red(self, tmp_path: Path, row: dict, job: dict) -> None:
+        code, out = _lint(tmp_path, _deploy(**job), [row])
         assert code == 1
-        assert "R5 ADMIT-STALE" in out
+        assert "R5 ADMIT-STALE" in out and "ADMITTED R5" not in out
 
     @pytest.mark.parametrize(
         "rows",
         [
             [_row(reviewer=None)],
+            [_row(runner=None)],
+            [_row(runner=[])],
             [_row(reviewer="Team-A ")],
             [_row(owner="")],
-            [_row(date="soon")],
-            [_row(date="2026-02-31")],
+            [_row(owner=7)],
+            [_row(date="2026-01-31")],
+            [_row(date=datetime.datetime(2026, 1, 31))],
             [_row(holds=[])],
             [_row(holds=["everything"])],
             [_row(holds="oidc")],
-            [_row(holds=["oidc", "oidc"])],
+            [_row(holds={"oidc": 1})],
             [_row(note="extra")],
+            [_row(job="a b")],
+            [_row(job="x\n::error::forged")],
+            [_row(file="../deploy.yml")],
+            [_row(calls="some-org/some-repo/.github/workflows/deploy.yml@main")],
             [_row(), _row()],
             ["deploy.yml"],
             {"file": "deploy.yml"},
         ],
     )
     def test_malformed_list_is_a_harness_error(self, tmp_path: Path, rows: object) -> None:
-        code, out = self._lint(tmp_path, rows)
+        code, out = _lint(tmp_path, _deploy(), rows)
         assert code == 2, out
+        assert out.count("\n") == 1
 
-    @pytest.mark.parametrize("raw", ["", "admitted:\n", "admitted: [", "Admitted: []\n"])
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "",
+            "admitted:\n",
+            "admitted: [",
+            "Admitted: []\n",
+            "admitted: []\nextra: 1\n",
+            "admitted: []\nadmitted: []\n",
+            "admitted:\n  - {file: deploy.yml, job: deploy, holds: [oidc], holds: [oidc, store]}\n",
+            "base: &b {a: 1}\nadmitted:\n  - {<<: *b}\n",
+            "admitted:\n  - {date: 2026-02-31}\n",
+            "admitted: " + "[" * 3000,
+        ],
+    )
     def test_unreadable_list_is_a_harness_error(self, tmp_path: Path, raw: str) -> None:
-        code, out = self._lint(tmp_path, None, raw=raw)
+        code, out = _lint(tmp_path, _deploy(), raw=raw)
         assert code == 2, out
 
-    def test_bare_yaml_date_is_accepted(self, tmp_path: Path) -> None:
-        raw = ("admitted:\n  - {file: deploy.yml, job: deploy, holds: [oidc], "
-               "owner: a, reviewer: b, date: 2026-01-31}\n")
-        code, out = self._lint(tmp_path, None, raw=raw)
+    def test_linked_or_undecodable_list_is_a_harness_error(self, tmp_path: Path) -> None:
+        root = _write_repo(tmp_path, _deploy())
+        (root / "real.yml").write_text(yaml.safe_dump({"admitted": [_row()]}), encoding="utf-8")
+        (root / ADMIT_REL).symlink_to(root / "real.yml")
+        assert lint.run(root, out=io.StringIO()) == 2
+        (root / ADMIT_REL).unlink()
+        (root / ADMIT_REL).write_bytes(b"admitted: [\xff]")
+        assert lint.run(root, out=io.StringIO()) == 2
+
+    def test_documented_row_is_accepted(self, tmp_path: Path) -> None:
+        text = lint.__doc__.split("      admitted:\n", 1)[1].split("  A job that calls", 1)[0]
+        raw = "admitted:\n" + "\n".join(line[6:] for line in text.splitlines()) + "\n"
+        code, out = _lint(tmp_path, _deploy(["self-hosted", "example-group"]), raw=raw)
         assert code == 0, out
 
-    def test_admission_covers_r4_but_not_the_r1_form(self, tmp_path: Path) -> None:
-        form = "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || 'ubuntu-latest' }}"
-        row = _row(holds=["environment", "oidc"])
-        code, out = self._lint(tmp_path / "bare", None, runs_on=form, environment="x")
-        assert code == 1 and "RED R4" in out
-        code, out = self._lint(tmp_path / "listed", [row], runs_on=form, environment="x")
-        assert code == 0, out
-        retired = "${{ vars.A8_LAB_RUNNER || 'ubuntu-latest' }}"
-        code, out = self._lint(tmp_path / "form", [row], runs_on=retired, environment="x")
-        assert code == 1 and "RED R1 FORM" in out
-
-    def test_pull_request_reach_is_a_warning(self, tmp_path: Path) -> None:
-        code, out = self._lint(tmp_path / "pr", [_row()], on="pull_request")
-        assert code == 0 and "WARN R5 ADMITTED-PR deploy.yml:deploy" in out
-        _, out = self._lint(tmp_path / "push", [_row()])
-        assert "ADMITTED-PR" not in out
+    def test_admission_waives_no_other_rule(self, tmp_path: Path) -> None:
+        for name, form, want in (("r4", PR_FORM, "RED R4"), ("r3", PLAIN_FORM, "RED R3"), ("r1", PLAIN_FORM, "RED R1")):
+            row = _row(runner=form, holds=["environment", "oidc"])
+            code, out = _lint(tmp_path / name, _deploy(form, environment="x"), [row])
+            assert code == 1 and want in out and "OWNED-KEYED" not in out, out
+        job = _job("self-hosted", permissions=OIDC, strategy={"matrix": {"r": [PR_FORM]}})
+        code, out = _lint(tmp_path / "strategy", {"deploy.yml": _wf({"deploy": job}, on="push")}, [_row()])
+        assert code == 1 and "RED R1 STRATEGY" in out
 
     def test_stored_value_name_is_never_printed(self, tmp_path: Path) -> None:
         env = {"X": "${{ secrets.PLANTED_NAME }}"}
-        code, out = self._lint(tmp_path, [_row(holds=["oidc", "store"])], env=env)
+        code, out = _lint(tmp_path, _deploy(env=env), [_row(holds=["oidc", "store"])])
         assert code == 0, out
         assert "PLANTED_NAME" not in out
+
+
+class TestAdmittedCalls:
+    def _files(self, uses: str, **with_map: object) -> dict[str, str]:
+        job: dict = {"uses": uses, "permissions": OIDC}
+        if with_map:
+            job["with"] = with_map
+        return {"deploy.yml": _wf({"deploy": job}, on="push")}
+
+    def test_remote_call_is_bound_to_its_commit_and_runner(self, tmp_path: Path) -> None:
+        files = self._files(REMOTE_CALL, runs_on="owned", service="x")
+        good = _row(calls=REMOTE_CALL, runner={"runs_on": "owned"})
+        assert _lint(tmp_path / "good", files, [good])[0] == 0
+        for name, row in (
+            ("sha", _row(calls=REMOTE_CALL[:-1] + "b", runner={"runs_on": "owned"})),
+            ("runner", _row(calls=REMOTE_CALL, runner={"runs_on": "other"})),
+            ("no-runner", _row(calls=REMOTE_CALL, runner=None)),
+            ("no-calls", _row(runner={"runs_on": "owned"})),
+        ):
+            code, out = _lint(tmp_path / name, files, [row])
+            assert code == 1 and "ADMIT-STALE" in out, (name, out)
+
+    def test_callee_job_that_inherits_oidc_needs_its_own_row(self, tmp_path: Path) -> None:
+        files = self._files("./.github/workflows/mid.yml")
+        files["mid.yml"] = _wf({"mid": {"uses": LOCAL_CALL}}, on="workflow_call")
+        files["callee.yml"] = _wf({"leaf": _job("self-hosted")}, on="workflow_call")
+        rows = [_row(calls="./.github/workflows/mid.yml", runner=None)]
+        code, out = _lint(tmp_path / "caller-only", files, rows)
+        assert code == 1
+        assert "OWNED-KEYED mid.yml:mid" in out and "OWNED-KEYED callee.yml:leaf" in out
+        rows += [_row(file="mid.yml", job="mid", calls=LOCAL_CALL, runner=None), _row(file="callee.yml", job="leaf")]
+        assert _lint(tmp_path / "all", files, rows)[0] == 0
+
+    def test_callee_that_sets_permissions_inherits_nothing(self, tmp_path: Path) -> None:
+        files = self._files(LOCAL_CALL)
+        files["callee.yml"] = _wf({"leaf": _job("self-hosted", permissions={"contents": "read"})}, on="workflow_call")
+        code, out = _lint(tmp_path, files, [_row(calls=LOCAL_CALL, runner=None)])
+        assert code == 0, out
+
+    def test_keyless_caller_passes_nothing_on_and_a_cycle_ends(self, tmp_path: Path) -> None:
+        read = {"contents": "read"}
+        files = {
+            "a.yml": _wf({"a": {"uses": LOCAL_CALL, "permissions": read}}),
+            "callee.yml": _wf({"leaf": _job("self-hosted"), "again": {"uses": LOCAL_CALL}}, on="workflow_call"),
+        }
+        code, out = _lint(tmp_path, files)
+        assert code == 0, out
+
+
+class TestHiddenContent:
+    def test_job_ids_yaml_does_not_read_as_text_fail_closed(self, tmp_path: Path) -> None:
+        for n, jobs in enumerate(("yes: {a}", "null: {a}", "yes: {a}\n  on: {a}", "j: {a}\n  j: {a}")):
+            body = "on: push\njobs:\n  " + jobs.replace("{a}", "{runs-on: ubuntu-latest, steps: []}") + "\n"
+            code, out = _lint(tmp_path / str(n), {"w.yml": body})
+            assert code == 2, out
+
+    def test_deploy_role_text_is_read_anywhere_in_a_keyed_job(self, tmp_path: Path) -> None:
+        arn = "arn:aws:iam::000000000000:role/github-actions-deploy"
+        for name, job in (
+            ("matrix", _job("self-hosted", permissions=OIDC, strategy={"matrix": {"role": [arn]}})),
+            ("run", {"runs-on": "self-hosted", "permissions": OIDC, "steps": [{"run": f"assume {arn}"}]}),
+        ):
+            code, out = _lint(tmp_path / name, {"deploy.yml": _wf({"deploy": job}, on="push")}, [_row()])
+            assert code == 1 and "holds deploy-role beyond its admitted row" in out, out
+        keyless = {"runs-on": "self-hosted", "permissions": {"contents": "read"}, "steps": [{"run": f"echo {arn}"}]}
+        assert _lint(tmp_path / "keyless", {"deploy.yml": _wf({"deploy": keyless}, on="push")})[0] == 0
+
+    def test_file_text_cannot_start_a_log_line(self, tmp_path: Path) -> None:
+        files = {"w.yml": _wf({"x\n::error::forged": _job("self-hosted", permissions=OIDC)})}
+        code, out = _lint(tmp_path, files)
+        assert code == 1
+        assert not any(line.startswith("::") for line in out.splitlines())
