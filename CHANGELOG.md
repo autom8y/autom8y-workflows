@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listed in the script), which runner registration must guarantee. Runner-group repository
   access, required status checks and identity-provider trust conditions are the controls
   R5 sits on top of.
+- **Lab-runner lint: an admitted-jobs list for R5.** A calling repository may list jobs
+  allowed to hold named key classes in `.github/owned-runner-admitted.yml` (`file`, `job`,
+  `holds`, `owner`, `reviewer`, `date`). A listed job passes R5, and R4, only while it holds
+  nothing beyond its row, and prints an `ADMITTED` line; a row that no longer matches its
+  job reads `RED R5 ADMIT-STALE`; a malformed file exits 2. With no file, nothing is
+  admitted. R1 and R3 still apply. An admitted job whose workflow pull requests trigger
+  prints `WARN R5 ADMITTED-PR`. The list records that a review happened; it does not prove
+  it, so protect the file by review. A caller that filters on paths must include this file.
 
 ### Changed
 - **Gitleaks scans a pull request's own commits, and fails on them.**
