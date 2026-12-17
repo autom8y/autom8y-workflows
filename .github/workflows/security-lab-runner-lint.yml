@@ -86,7 +86,8 @@ jobs:
               inherit      secrets: inherit (no caller is exempt under R5);
               environment  a job environment:;
               app-pair     APP_ID / APP_PRIVATE_KEY;
-              deploy-role  github-actions-deploy, anywhere in a job that holds another
+              deploy-role  github-actions-deploy in an env or with value, or anywhere in
+                           the job or the workflow's own keys when the job holds another
                            class. Another role, or a role name held in a variable, is
                            not recognized.
             Otherwise RED R5 OWNED-KEYED, naming file, job and key classes only, never a
@@ -101,17 +102,19 @@ jobs:
                     owner: example-owner          # the repository's owner
                     reviewer: example-reviewer    # who reviewed it; not the owner
                     date: 2026-01-31              # the day of that review
-            A job that calls another workflow has no runs-on. Its row gives calls: the
-            exact uses value (a remote one pinned to a 40-hex commit), and runner: a
-            mapping of the with: inputs that name a runner, left out when there are none.
+            A job that calls another workflow has no runs-on. In place of runner, its row
+            gives calls: the exact uses value (a remote one pinned to a 40-hex commit),
+            and with: the job's exact with mapping, left out when it has none. A job with
+            a matrix cannot be admitted: give the admitted leg its own job.
             A listed job passes R5 only while it matches its row: a class beyond the row
             reads RED R5 OWNED-KEYED; a row that no longer matches its job reads RED R5
             ADMIT-STALE, so remove the row when a job moves back to a hosted runner. R1,
-            R3 and R4 still apply. A malformed file is a harness error. Limits: a matrix
-            job's row admits every leg; a row fixes the runner's text, not the value of a
-            variable in it; a class is not a list of contents; and the file records a
-            review without proving one happened. A caller that filters on paths must
-            include this file, or removing a row runs no check.
+            R3 and R4 still apply. A malformed file is a harness error. Limits: a row
+            fixes the runner's text, not the value of a variable or an input default
+            behind it; it does not fix the job's triggers or steps, so an admitted job
+            that pull requests can start reads the same; a class is not a list of
+            contents; and the file records a review without proving one happened. A caller
+            that filters on paths must include this file, or removing a row runs no check.
             WARN lines leave the exit code unchanged:
               R5 OWNED-TOKEN  an OWNED job whose job token holds an explicit write scope
                               (write:<scope>), or that sets no permissions at job or
@@ -215,8 +218,8 @@ jobs:
 
 
           def _plain(line: str) -> str:
-              """Escape control characters, so file text cannot start a new log line."""
-              return "".join(c if c.isprintable() else repr(c)[1:-1] for c in line)
+              """Escape control characters and the runner's ##[ form, so file text stays text."""
+              return "".join(c if c.isprintable() else repr(c)[1:-1] for c in line).replace("##[", "## [")
 
 
           def load_workflows(root: Path) -> dict[str, dict]:
@@ -228,6 +231,8 @@ jobs:
                   doc = _load_yaml(path)
                   if not isinstance(doc, dict):
                       raise HarnessError(f"{path.name} is not a YAML mapping")
+                  if "on" in doc and True in doc:
+                      raise HarnessError(f"{path.name}: sets on twice")  # quoted and bare
                   out[path.name] = doc
               return out
 
@@ -634,7 +639,10 @@ jobs:
               if not SHARED_REUSABLE_RE.match(uses):
                   return True  # a remote callee whose runners are not read here
               for key, val in with_map.items():
-                  if _names_runner(key, val) and not (_literal_hosted(val) or val == ""):
+                  names_runner = bool(RUNNER_KEY_RE.search(str(key))) or bool(
+                      RUNNER_HINT_RE.search(json.dumps(val, default=str))
+                  )
+                  if names_runner and not (_literal_hosted(val) or val == ""):
                       return True
               return False
 
@@ -725,7 +733,8 @@ jobs:
                       for m in STORE_RE.finditer(expr):
                           if (m.group("name") or "").upper() != JOB_TOKEN:
                               classes.add("store")
-              if classes and any(DEPLOY_ROLE_RE.search(t) for t in _strings([job, wf_env])):
+              shared = {k: v for k, v in doc.items() if k != "jobs"}
+              if classes and any(DEPLOY_ROLE_RE.search(t) for t in _strings([job, shared])):
                   classes.add("deploy-role")
               return sorted(classes)
 
@@ -747,7 +756,7 @@ jobs:
           ADMIT_REL = ".github/owned-runner-admitted.yml"
           KEY_CLASSES = frozenset({"oidc", "store", "inherit", "environment", "app-pair", "deploy-role"})
           _ROW_KEYS = frozenset({"file", "job", "holds", "owner", "reviewer", "date"})
-          _ROUTE_KEYS = frozenset({"runner", "calls"})
+          _ROUTE_KEYS = frozenset({"runner", "calls", "with"})
           _ROW_FILE_RE = re.compile(r"[A-Za-z0-9_.-]+\.ya?ml")
           _ROW_JOB_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
           _ROW_CALLS_RE = re.compile(r"\./\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml|[^\s@]+@[0-9a-f]{40}")
@@ -757,8 +766,8 @@ jobs:
               """Why a row of the admitted-jobs list is malformed, or None."""
               if not isinstance(row, dict) or not _ROW_KEYS <= set(row) <= _ROW_KEYS | _ROUTE_KEYS:
                   return f"needs {', '.join(sorted(_ROW_KEYS))}, and runner or calls, and nothing else"
-              if not _ROUTE_KEYS & set(row):
-                  return "needs runner, or calls for a job that calls a workflow"
+              if ("runner" in row) == ("calls" in row) or ("with" in row and "calls" not in row):
+                  return "needs runner, or calls (and with, if any) for a job that calls a workflow"
               for key, form in (("file", _ROW_FILE_RE), ("job", _ROW_JOB_RE), ("calls", _ROW_CALLS_RE)):
                   if key in row and not (isinstance(row[key], str) and form.fullmatch(row[key])):
                       return f"{key} is not in the expected form"
@@ -800,21 +809,16 @@ jobs:
               return out
 
 
-          def _names_runner(key: object, val: object) -> bool:
-              return bool(RUNNER_KEY_RE.search(str(key))) or bool(
-                  RUNNER_HINT_RE.search(json.dumps(val, default=str))
-              )
-
-
           def _job_route(job: dict) -> dict:
-              """The runner and calls fields a row must carry to match this job."""
+              """The route fields a row must carry to match this job."""
               if "runs-on" in job:
                   return {"runner": job["runs-on"]}
-              route: dict = {"calls": job.get("uses")}
-              inputs = {k: v for k, v in _with_map(job).items() if _names_runner(k, v)}
-              if inputs:
-                  route["runner"] = inputs
-              return route
+              return {"calls": job.get("uses"), **({"with": job["with"]} if "with" in job else {})}
+
+
+          def _has_matrix(job: dict) -> bool:
+              strategy = job.get("strategy")
+              return strategy is not None and not (isinstance(strategy, dict) and "matrix" not in strategy)
 
 
           def lint_admitted(
@@ -830,8 +834,10 @@ jobs:
                       stale = "no such job; remove the row"
                   elif not _top_job_owned(workflows, job):
                       stale = "the job is GitHub-hosted; remove the row"
+                  elif _has_matrix(job):
+                      stale = "a job with a matrix cannot be admitted; give the admitted leg its own job"
                   elif _job_route(job) != {k: row[k] for k in _ROUTE_KEYS if k in row}:
-                      stale = "the job's runner or called workflow differs from the row; review it again"
+                      stale = "the job's runner, called workflow or inputs differ from the row; review it again"
                   else:
                       held = set(_owned_key_classes(workflows, wf, job))
                       unheld = set(row["holds"]) - held

@@ -30,8 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   R5 sits on top of.
 - **Lab-runner lint: an admitted-jobs list for R5.** A calling repository may list
   reviewed jobs in `.github/owned-runner-admitted.yml`. One row admits one job, and fixes
-  the key classes it holds, its runner, the workflow it calls if any, the repository's
-  owner, a different reviewer and the review date (format in the script's docstring). A key
+  the key classes it holds, its `runs-on` text or the workflow it calls with every input,
+  the repository's owner, a different reviewer and the review date (format and limits in the
+  script's docstring). A job with a matrix cannot be admitted. A key
   beyond the row reads `RED R5 OWNED-KEYED`; a row that no longer matches its job reads
   `RED R5 ADMIT-STALE`; a malformed file exits 2. With no file, nothing is admitted. R1, R3
   and R4 still apply to a listed job. The file records a review without proving one
@@ -39,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workflow: otherwise removing a row runs no check.
 - **Lab-runner lint reads more strictly.** R5 counts an id-token that a called workflow's
   job inherits from a caller in the same repository, and deploy-role text anywhere in a job
-  that holds another credential. A workflow with a repeated key, a merge key, or a job id
+  that holds another credential, or in its workflow's own keys. A workflow with a repeated key, a merge key, or a job id
   YAML does not read as text exits 2. Control characters in file text are escaped in output.
 
 ### Changed

@@ -668,31 +668,59 @@ class TestRuleR5:
         assert rc == 1, out
         assert "RED R5 OWNED-KEYED e.yml:j:" in out and "store" in out
 
-    def test_this_repository_routes_reusable_runners_only_through_runner_named_inputs(self) -> None:
-        # The premise behind SHARED_REUSABLE_RE: a pinned reusable from this repository
-        # picks a non-hosted runner only through an input RUNNER_KEY_RE names, and falls
-        # back to a hosted label when that input is empty.
+    @staticmethod
+    def _reusable_faults(doc: dict) -> list[str]:
+        """Why a reusable breaks the premise behind SHARED_REUSABLE_RE: it picks a
+        non-hosted runner only through an input RUNNER_KEY_RE names, falls back to a
+        hosted label, sets every job's permissions, and calls no other repository."""
         hosted_choice_inputs = {"runner_size"}
-        wf_dir = REPO_ROOT / ".github" / "workflows"
-        checked = 0
-        for path in sorted([*wf_dir.glob("*.yml"), *wf_dir.glob("*.yaml")]):
-            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-            on = doc.get("on", doc.get(True))
-            if not (isinstance(on, dict) and "workflow_call" in on):
+        if lint.CALL_EVENT not in lint._event_names(doc):
+            return []
+        faults = []
+        declared = lint._declared_inputs(doc)
+        for job_id, job in lint.jobs_of(doc).items():
+            if job.get("permissions", doc.get("permissions")) is None:
+                faults.append(f"{job_id}: sets no permissions")
+            if not str(job.get("uses", lint.LOCAL_CALL_PREFIX)).startswith(lint.LOCAL_CALL_PREFIX):
+                faults.append(f"{job_id}: calls another repository")
+            runs_on = job.get("runs-on")
+            if runs_on is None or lint._literal_hosted(runs_on):
                 continue
-            for job_id, job in (doc.get("jobs") or {}).items():
-                runs_on = job.get("runs-on")
-                if runs_on is None or lint._literal_hosted(runs_on):
-                    continue
-                checked += 1
-                assert isinstance(runs_on, str), (path.name, job_id)
-                assert "vars." not in runs_on and "matrix." not in runs_on, (path.name, job_id)
-                refs = set(re.findall(r"inputs\.([A-Za-z_][A-Za-z0-9_-]*)", runs_on))
-                assert refs, (path.name, job_id, runs_on)
-                for ref in refs:
-                    assert lint.RUNNER_KEY_RE.search(ref) or ref in hosted_choice_inputs, (path.name, job_id, ref)
-                assert "|| 'ubuntu-" in runs_on, (path.name, job_id, runs_on)
-        assert checked > 0
+            text = str(runs_on)
+            refs = set(re.findall(r"inputs\.([A-Za-z_][A-Za-z0-9_-]*)", text))
+            if not refs or "vars." in text or "matrix." in text or "|| 'ubuntu-" not in text:
+                faults.append(f"{job_id}: runner not chosen by input with a hosted fallback")
+            for ref in refs - hosted_choice_inputs:
+                default = (declared.get(ref) or {}).get("default")
+                if not lint.RUNNER_KEY_RE.search(ref):
+                    faults.append(f"{job_id}: input {ref} does not name a runner")
+                if default not in (None, "") and not lint._literal_hosted(default):
+                    faults.append(f"{job_id}: input {ref} defaults to {default!r}")
+        return faults
+
+    def test_this_repository_routes_reusable_runners_only_through_runner_named_inputs(self) -> None:
+        faults = {
+            name: found
+            for name, doc in lint.load_workflows(REPO_ROOT).items()
+            if (found := self._reusable_faults(doc))
+        }
+        assert faults == {}
+
+    @pytest.mark.parametrize("on", ["workflow_call", ["workflow_call"], {"workflow_call": None}])
+    def test_the_premise_check_catches_planted_breaks(self, on: object) -> None:
+        read = {"contents": "read"}
+        by_input = "${{ inputs.runs_on || 'ubuntu-latest' }}"
+        good = {"runs-on": by_input, "permissions": read}
+        assert self._reusable_faults({"on": on, "jobs": {"j": good}}) == []
+        for bad in (
+            {"runs-on": "self-hosted", "permissions": read},
+            {"runs-on": "ubuntu-latest"},
+            {"uses": REMOTE_CALL, "permissions": read},
+            {"runs-on": "${{ inputs.pool || 'ubuntu-latest' }}", "permissions": read},
+        ):
+            assert self._reusable_faults({"on": on, "jobs": {"j": bad}}), bad
+        call = {"workflow_call": {"inputs": {"runs_on": {"default": "self-hosted"}}}}
+        assert self._reusable_faults({"on": call, "jobs": {"j": good}})
 
     def test_callee_with_no_local_caller_is_owned(self, tmp_path: Path) -> None:
         callee = _wf(
@@ -787,7 +815,9 @@ class TestAdmittedJobs:
             (_row(), {"permissions": {"contents": "read"}}),
             (_row(), {"runs_on": "other-owned"}),
             (_row(), {"runs_on": ["self-hosted"]}),
-            (_row(calls=REMOTE_CALL), {}),
+            (_row(runner=None, calls=REMOTE_CALL), {}),
+            (_row(), {"strategy": {"matrix": {"leg": ["a"]}}}),
+            (_row(), {"strategy": "${{ fromJSON(inputs.legs) }}"}),
         ],
     )
     def test_row_that_no_longer_matches_reads_red(self, tmp_path: Path, row: dict, job: dict) -> None:
@@ -801,6 +831,8 @@ class TestAdmittedJobs:
             [_row(reviewer=None)],
             [_row(runner=None)],
             [_row(runner=[])],
+            [_row(calls=REMOTE_CALL)],
+            [{**_row(), "with": {"a": "b"}}],
             [_row(reviewer="Team-A ")],
             [_row(owner="")],
             [_row(owner=7)],
@@ -882,18 +914,20 @@ class TestAdmittedCalls:
             job["with"] = with_map
         return {"deploy.yml": _wf({"deploy": job}, on="push")}
 
-    def test_remote_call_is_bound_to_its_commit_and_runner(self, tmp_path: Path) -> None:
-        files = self._files(REMOTE_CALL, runs_on="owned", service="x")
-        good = _row(calls=REMOTE_CALL, runner={"runs_on": "owned"})
+    def test_call_is_bound_to_its_commit_and_every_input(self, tmp_path: Path) -> None:
+        files = self._files(REMOTE_CALL, pool="owned", service="x")
+        good = {**_row(calls=REMOTE_CALL, runner=None), "with": {"pool": "owned", "service": "x"}}
         assert _lint(tmp_path / "good", files, [good])[0] == 0
-        for name, row in (
-            ("sha", _row(calls=REMOTE_CALL[:-1] + "b", runner={"runs_on": "owned"})),
-            ("runner", _row(calls=REMOTE_CALL, runner={"runs_on": "other"})),
-            ("no-runner", _row(calls=REMOTE_CALL, runner=None)),
-            ("no-calls", _row(runner={"runs_on": "owned"})),
+        for name, change in (
+            ("sha", {"calls": REMOTE_CALL[:-1] + "b"}),
+            ("pool", {"with": {"pool": "other", "service": "x"}}),
+            ("service", {"with": {"pool": "owned", "service": "y"}}),
+            ("missing", {"with": {"pool": "owned"}}),
         ):
-            code, out = _lint(tmp_path / name, files, [row])
+            code, out = _lint(tmp_path / name, files, [{**good, **change}])
             assert code == 1 and "ADMIT-STALE" in out, (name, out)
+        no_with = {k: v for k, v in good.items() if k != "with"}
+        assert _lint(tmp_path / "no-with", files, [no_with])[0] == 1
 
     def test_callee_job_that_inherits_oidc_needs_its_own_row(self, tmp_path: Path) -> None:
         files = self._files("./.github/workflows/mid.yml")
@@ -905,6 +939,15 @@ class TestAdmittedCalls:
         assert "OWNED-KEYED mid.yml:mid" in out and "OWNED-KEYED callee.yml:leaf" in out
         rows += [_row(file="mid.yml", job="mid", calls=LOCAL_CALL, runner=None), _row(file="callee.yml", job="leaf")]
         assert _lint(tmp_path / "all", files, rows)[0] == 0
+
+    def test_a_keyed_caller_counts_after_a_keyless_one(self, tmp_path: Path) -> None:
+        files = {
+            "a.yml": _wf({"a": {"uses": LOCAL_CALL, "permissions": {"contents": "read"}}}),
+            "callee.yml": _wf({"leaf": _job("self-hosted")}, on="workflow_call"),
+            "z.yml": _wf({"z": {"uses": LOCAL_CALL, "permissions": OIDC}}),
+        }
+        code, out = _lint(tmp_path, files)
+        assert code == 1 and "OWNED-KEYED callee.yml:leaf" in out, out
 
     def test_callee_that_sets_permissions_inherits_nothing(self, tmp_path: Path) -> None:
         files = self._files(LOCAL_CALL)
@@ -924,6 +967,10 @@ class TestAdmittedCalls:
 
 class TestHiddenContent:
     def test_job_ids_yaml_does_not_read_as_text_fail_closed(self, tmp_path: Path) -> None:
+        on_twice = "'on': push\non: pull_request_target\njobs: {}\n"
+        merge = "on: push\nx: &x {a: 1}\nenv:\n  <<: *x\njobs: {}\n"
+        for n, body in enumerate((on_twice, merge)):
+            assert _lint(tmp_path / f"top{n}", {"w.yml": body})[0] == 2, body
         for n, jobs in enumerate(("yes: {a}", "null: {a}", "yes: {a}\n  on: {a}", "j: {a}\n  j: {a}")):
             body = "on: push\njobs:\n  " + jobs.replace("{a}", "{runs-on: ubuntu-latest, steps: []}") + "\n"
             code, out = _lint(tmp_path / str(n), {"w.yml": body})
@@ -937,6 +984,13 @@ class TestHiddenContent:
         ):
             code, out = _lint(tmp_path / name, {"deploy.yml": _wf({"deploy": job}, on="push")}, [_row()])
             assert code == 1 and "holds deploy-role beyond its admitted row" in out, out
+        keyed = _job("self-hosted", permissions=OIDC)
+        for name, body in (
+            ("wf-env", _wf({"deploy": keyed}, on="push", env={"ROLE": arn})),
+            ("wf-input", _wf({"deploy": keyed}, on={"workflow_dispatch": {"inputs": {"role": {"default": arn}}}})),
+        ):
+            code, out = _lint(tmp_path / name, {"deploy.yml": body}, [_row()])
+            assert code == 1 and "holds deploy-role beyond its admitted row" in out, out
         keyless = {"runs-on": "self-hosted", "permissions": {"contents": "read"}, "steps": [{"run": f"echo {arn}"}]}
         assert _lint(tmp_path / "keyless", {"deploy.yml": _wf({"deploy": keyless}, on="push")})[0] == 0
 
@@ -944,4 +998,12 @@ class TestHiddenContent:
         files = {"w.yml": _wf({"x\n::error::forged": _job("self-hosted", permissions=OIDC)})}
         code, out = _lint(tmp_path, files)
         assert code == 1
+        for name, files, want in (
+            ("warn", {"w.yml": _wf({"x\n::y": _job("self-hosted")})}, "WARN"),
+            ("harness", {"w\n::y.yml": "jobs: ["}, "HARNESS"),
+        ):
+            more = _lint(tmp_path / name, files)[1]
+            assert want in more
+            out += more
         assert not any(line.startswith("::") for line in out.splitlines())
+        assert lint._plain("RED a##[stop-commands]b\n::c") == "RED a## [stop-commands]b\\n::c"
