@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import re
 from pathlib import Path
 
 import pytest
@@ -76,7 +77,7 @@ class TestWorkflowParityAndHardening:
 
 
 class TestRulesR1R3R4:
-    def test_green_on_canonical_pr_only_keyless_and_keyed_jobs(self, tmp_path: Path) -> None:
+    def test_green_on_canonical_pr_only_keyless_jobs(self, tmp_path: Path) -> None:
         rc, out = _run_lint(
             tmp_path,
             {
@@ -87,14 +88,6 @@ class TestRulesR1R3R4:
                     f"  a:\n    runs-on: {PR_FORM}\n    steps:\n      - run: echo ok\n"
                     f"  b:\n    runs-on: {PR_FORM_SLIM}\n    steps:\n      - run: echo ok\n"
                 ),
-                "oidc.yml": (
-                    "on:\n  pull_request: {}\n  merge_group: {}\n"
-                    "permissions:\n  contents: read\n  id-token: write\n"
-                    "jobs:\n"
-                    f"  test:\n    runs-on: {PR_FORM}\n    steps:\n"
-                    "      - uses: aws-actions/configure-aws-credentials@0123456789abcdef0123456789abcdef01234567\n"
-                    "        with:\n          role-to-assume: arn:aws:iam::111122223333:role/github-actions-ci-read\n"
-                ),
                 "gitleaks.yml": (
                     "on: [pull_request, push]\n"
                     "permissions:\n  contents: read\n  security-events: write\n"
@@ -103,6 +96,25 @@ class TestRulesR1R3R4:
                     "    uses: autom8y/autom8y-workflows/.github/workflows/security-gitleaks.yml@e6cf296360ff3eed29971ba673dc4b99d12802c4\n"
                     "    with:\n"
                     f"      runs_on: {PR_FORM_EMPTY}\n"
+                ),
+            },
+        )
+        assert rc == 0, out
+        assert "lab-runner-form-lint: GREEN" in out
+
+    def test_keyed_pr_only_jobs_pass_r1_r3_r4_and_read_red_r5(self, tmp_path: Path) -> None:
+        # R1/R3/R4 admit these two (unchanged); R5 refuses them: the PR-only form
+        # reaches the lab on pull_request, so the job may hold no key at all.
+        rc, out = _run_lint(
+            tmp_path,
+            {
+                "oidc.yml": (
+                    "on:\n  pull_request: {}\n  merge_group: {}\n"
+                    "permissions:\n  contents: read\n  id-token: write\n"
+                    "jobs:\n"
+                    f"  test:\n    runs-on: {PR_FORM}\n    steps:\n"
+                    "      - uses: aws-actions/configure-aws-credentials@0123456789abcdef0123456789abcdef01234567\n"
+                    "        with:\n          role-to-assume: arn:aws:iam::111122223333:role/github-actions-ci-read\n"
                 ),
                 "sat.yml": (
                     "on: [pull_request, push, workflow_dispatch]\n"
@@ -116,8 +128,10 @@ class TestRulesR1R3R4:
                 ),
             },
         )
-        assert rc == 0, out
-        assert "lab-runner-form-lint: GREEN" in out
+        assert rc == 1, out
+        assert "RED (0 R1, 0 R3, 0 R4, 2 R5;" in out
+        assert "RED R5 OWNED-KEYED oidc.yml:test:" in out and "holds oidc" in out
+        assert "RED R5 OWNED-KEYED sat.yml:ci:" in out and "holds inherit" in out
 
     @pytest.mark.parametrize(
         "bad_runs_on",
@@ -420,3 +434,286 @@ class TestRulesR1R3R4:
         )
         assert rc == 1, out
         assert "RED R3 KEYED-NONPR nullperm.yml:j:" in out
+
+
+def _wf(jobs: dict, on: object = "pull_request", **top: object) -> str:
+    doc: dict = {"on": on, **top, "jobs": jobs}
+    return yaml.safe_dump(doc, sort_keys=False)
+
+
+def _job(runs_on: object, **extra: object) -> dict:
+    return {"runs-on": runs_on, **extra, "steps": [{"run": "echo x"}]}
+
+
+OIDC = {"id-token": "write", "contents": "read"}
+OTHER_VAR_FORM = (
+    "${{ (github.event_name == 'pull_request' && vars.OTHER_RUNNER == 'on') "
+    "&& fromJSON('[\"self-hosted\",\"linux\",\"x64\"]') || 'ubuntu-latest' }}"
+)
+SECOND_LAB_FORM = (
+    "${{ github.event_name == 'pull_request' && needs.router.outputs.lab == 'alive' "
+    "&& vars.SECOND_LAB_RUNNER || 'ubuntu-slim' }}"
+)
+
+
+class TestRuleR5:
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            PR_FORM,
+            PLAIN_FORM,
+            OTHER_VAR_FORM,
+            SECOND_LAB_FORM,
+            "${{ vars.ANY_NEW_RUNNER }}",
+            "self-hosted",
+            "some-lab-label",
+            ["self-hosted", "linux"],
+            ["ubuntu-latest", "self-hosted"],
+            {"group": "any-group"},
+            {"group": "any-group", "labels": ["ubuntu-latest"]},
+            {"labels": ["self-hosted"]},
+            "${{ inputs.runner }}",
+        ],
+    )
+    def test_every_route_not_provably_hosted_is_owned(self, tmp_path: Path, runs_on: object) -> None:
+        rc, out = _run_lint(tmp_path, {"r.yml": _wf({"j": _job(runs_on, permissions=OIDC)})})
+        assert rc == 1, out
+        assert "RED R5 OWNED-KEYED r.yml:j:" in out and "holds oidc" in out
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            "ubuntu-latest",
+            "ubuntu-slim",
+            "ubuntu-24.04",
+            "ubuntu-24.04-arm",
+            "macos-latest",
+            "windows-latest",
+            ["ubuntu-slim"],
+            {"labels": "ubuntu-latest"},
+            {"labels": ["macos-14"]},
+        ],
+    )
+    def test_keyed_job_on_a_hosted_label_is_green(self, tmp_path: Path, runs_on: object) -> None:
+        job = _job(
+            runs_on,
+            permissions=OIDC,
+            environment="production",
+            env={"K": "${{ secrets.ANY_STORED_VALUE }}"},
+        )
+        rc, out = _run_lint(tmp_path, {"h.yml": _wf({"j": job}, on=["pull_request", "push"])})
+        assert rc == 0, out
+        assert "R5" not in out.replace("0 R5", "")
+
+    def test_keyed_bare_hosted_job_with_inherited_oidc_is_green(self, tmp_path: Path) -> None:
+        # The shape of a keyed test job kept hosted on every event.
+        rc, out = _run_lint(
+            tmp_path,
+            {"svc.yml": _wf({"test": _job("ubuntu-latest")}, on={"workflow_call": {}}, permissions=OIDC)},
+        )
+        assert rc == 0, out
+
+    def test_matrix_runner_is_hosted_only_when_every_value_is(self, tmp_path: Path) -> None:
+        hosted = {"matrix": {"os": ["ubuntu-latest", "macos-latest"], "include": [{"os": "windows-latest"}]}}
+        rc, out = _run_lint(
+            tmp_path, {"m.yml": _wf({"j": _job("${{ matrix.os }}", permissions=OIDC, strategy=hosted)})}
+        )
+        assert rc == 0, out
+        for strategy in (
+            {"matrix": {"os": ["ubuntu-latest", "self-hosted"]}},
+            {"matrix": {"os": ["ubuntu-latest"], "include": [{"os": "self-hosted"}]}},
+            {"matrix": "${{ fromJSON(vars.M) }}"},
+        ):
+            rc, out = _run_lint(
+                tmp_path,
+                {"m.yml": _wf({"j": _job("${{ matrix.os }}", permissions=OIDC, strategy=strategy)})},
+            )
+            assert rc == 1, (strategy, out)
+            assert "RED R5 OWNED-KEYED m.yml:j:" in out
+
+    @pytest.mark.parametrize(
+        ("top", "job_extra", "cls"),
+        [
+            ({}, {"permissions": {"id-token": "write"}}, "oidc"),
+            ({}, {"permissions": "write-all"}, "oidc"),
+            ({}, {"permissions": None}, "oidc"),
+            ({"permissions": None}, {}, "oidc"),
+            ({"permissions": {"id-token": "write"}}, {}, "oidc"),
+            ({}, {"env": {"K": "${{ secrets.ANY_STORED_VALUE }}"}}, "store"),
+            ({"env": {"K": "${{ secrets.ANY_STORED_VALUE }}"}}, {}, "store"),
+            ({}, {"env": {"K": "${{ toJSON(secrets) }}"}}, "store"),
+            ({}, {"environment": "production"}, "environment"),
+            ({}, {"env": {"A": "${{ vars.APP_ID }}"}}, "app-pair"),
+            ({}, {"env": {"R": "arn:aws:iam::111122223333:role/github-actions-deploy"}}, "deploy-role"),
+        ],
+    )
+    def test_each_key_class_on_an_owned_job_reads_red_without_naming_a_stored_value(
+        self, tmp_path: Path, top: dict, job_extra: dict, cls: str
+    ) -> None:
+        rc, out = _run_lint(tmp_path, {"k.yml": _wf({"j": _job("self-hosted", **job_extra)}, **top)})
+        assert rc == 1, out
+        assert "RED R5 OWNED-KEYED k.yml:j:" in out
+        assert cls in out.split("RED R5 OWNED-KEYED k.yml:j:", 1)[1].splitlines()[0]
+        assert "ANY_STORED_VALUE" not in out
+
+    def test_workflow_level_oidc_is_inherited_two_sided(self, tmp_path: Path) -> None:
+        rc, out = _run_lint(
+            tmp_path, {"w.yml": _wf({"j": _job("self-hosted")}, permissions={"id-token": "write"})}
+        )
+        assert rc == 1, out
+        assert "RED R5 OWNED-KEYED w.yml:j:" in out and "holds oidc" in out
+        rc, out = _run_lint(tmp_path, {"w.yml": _wf({"j": _job("self-hosted")}, permissions={"contents": "read"})})
+        assert rc == 0, out
+
+    def test_job_token_is_not_a_stored_value_on_an_owned_job(self, tmp_path: Path) -> None:
+        job = _job("self-hosted", permissions={"contents": "read"}, env={"GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}"})
+        rc, out = _run_lint(tmp_path, {"t.yml": _wf({"j": job})})
+        assert rc == 0, out
+
+    def test_reusable_callers_no_exemption_for_a_pinned_secrets_map(self, tmp_path: Path) -> None:
+        caller = {
+            "uses": PINNED_SAT,
+            "with": {"test_runs_on": PR_FORM},
+            "secrets": {"TOKEN": "${{ secrets.ANY_STORED_VALUE }}"},
+        }
+        rc, out = _run_lint(tmp_path, {"c.yml": _wf({"ci": caller}, permissions={"contents": "read"})})
+        assert rc == 1, out
+        r5_line = next(line for line in out.splitlines() if line.startswith("RED R5 OWNED-KEYED c.yml:ci:"))
+        assert "store" in r5_line
+        assert "ANY_STORED_VALUE" not in r5_line
+
+    def test_shared_pinned_reusable_is_owned_only_through_a_runner_input(self, tmp_path: Path) -> None:
+        shared = (
+            "autom8y/autom8y-workflows/.github/workflows/security-gitleaks.yml"
+            "@0123456789abcdef0123456789abcdef01234567"
+        )
+        for with_map, expect in (
+            ({"runs_on": "self-hosted"}, 1),
+            ({"runner": "${{ vars.ANY_RUNNER }}"}, 1),
+            ({"label": "self-hosted"}, 1),
+            ({"runs_on": PR_FORM}, 1),
+            ({"runs_on": "ubuntu-latest"}, 0),
+            ({"runs_on": ""}, 0),
+            ({"version": "${{ github.sha }}"}, 0),
+            ({}, 0),
+        ):
+            caller = {"uses": shared, "with": with_map, "secrets": "inherit"}
+            rc, out = _run_lint(tmp_path, {"c.yml": _wf({"ci": caller}, permissions={"contents": "read"})})
+            assert rc == expect, (with_map, out)
+
+    @pytest.mark.parametrize(
+        "uses",
+        [
+            "someorg/somerepo/.github/workflows/x.yml@0123456789abcdef0123456789abcdef01234567",
+            "autom8y/autom8y-workflows/.github/workflows/security-gitleaks.yml@main",
+        ],
+    )
+    def test_other_remote_callee_holding_a_key_is_owned(self, tmp_path: Path, uses: str) -> None:
+        keyed = {"uses": uses, "with": {"runs_on": "ubuntu-latest"}, "secrets": "inherit"}
+        rc, out = _run_lint(tmp_path, {"c.yml": _wf({"ci": keyed}, permissions={"contents": "read"})})
+        assert rc == 1, out
+        assert "RED R5 OWNED-KEYED c.yml:ci:" in out and "inherit" in out
+        keyless = {"uses": uses, "with": {"runs_on": "ubuntu-latest"}}
+        rc, out = _run_lint(tmp_path, {"c.yml": _wf({"ci": keyless}, permissions={"contents": "read"})})
+        assert rc == 0, out
+
+    def test_input_routed_job_is_owned_even_with_a_hosted_local_caller(self, tmp_path: Path) -> None:
+        # A caller in another repository can pass any label, so a keyed job whose
+        # runs-on is an input reads RED in its own file.
+        callee = _wf(
+            {"j": _job("${{ inputs.runner }}", permissions=OIDC)},
+            on={"workflow_call": {"inputs": {"runner": {"type": "string", "default": "ubuntu-latest"}}}},
+        )
+        caller = _wf(
+            {"call": {"uses": "./.github/workflows/callee.yml", "with": {"runner": "ubuntu-latest"}}},
+            permissions={"contents": "read"},
+        )
+        rc, out = _run_lint(tmp_path, {"callee.yml": callee, "caller.yml": caller})
+        assert rc == 1, out
+        assert "RED R5 OWNED-KEYED callee.yml:j:" in out
+        assert "caller.yml:call" not in out.split("WARN", 1)[0]
+
+    def test_local_caller_is_classed_through_its_callee(self, tmp_path: Path) -> None:
+        hosted_callee = _wf({"j": _job("ubuntu-latest")}, on={"workflow_call": {}})
+        owned_callee = _wf({"j": _job("self-hosted")}, on={"workflow_call": {}})
+        for callee, expect in ((hosted_callee, 0), (owned_callee, 1)):
+            caller = _wf(
+                {"call": {"uses": "./.github/workflows/callee.yml", "secrets": "inherit"}},
+                permissions={"contents": "read"},
+            )
+            rc, out = _run_lint(tmp_path, {"callee.yml": callee, "caller.yml": caller})
+            assert rc == expect, out
+            if expect:
+                assert "RED R5 OWNED-KEYED caller.yml:call:" in out and "inherit" in out
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "on: pull_request\nJobs:\n  j:\n    runs-on: self-hosted\n    steps:\n      - run: echo x\n",
+            "on: pull_request\njobs:\n  j:\n    runs-on: self-hosted\n    Environment: prod\n"
+            "    steps:\n      - run: echo x\n",
+            "on: pull_request\njobs:\n  j:\n    runs-on: self-hosted\n    permissions:\n"
+            "      ID-TOKEN: write\n    steps:\n      - run: echo x\n",
+        ],
+    )
+    def test_case_variant_keys_fail_closed(self, tmp_path: Path, body: str) -> None:
+        rc, out = _run_lint(tmp_path, {"case.yml": body})
+        assert rc == 2, out
+        assert "HARNESS:" in out and "only by case" in out
+
+    def test_workflow_env_given_as_an_expression_is_scanned(self, tmp_path: Path) -> None:
+        body = _wf({"j": _job("self-hosted", permissions={"contents": "read"})}, env="${{ fromJSON(secrets.ALL) }}")
+        rc, out = _run_lint(tmp_path, {"e.yml": body})
+        assert rc == 1, out
+        assert "RED R5 OWNED-KEYED e.yml:j:" in out and "store" in out
+
+    def test_this_repository_routes_reusable_runners_only_through_runner_named_inputs(self) -> None:
+        # The premise behind SHARED_REUSABLE_RE: a pinned reusable from this repository
+        # picks a non-hosted runner only through an input RUNNER_KEY_RE names, and falls
+        # back to a hosted label when that input is empty.
+        hosted_choice_inputs = {"runner_size"}
+        wf_dir = REPO_ROOT / ".github" / "workflows"
+        checked = 0
+        for path in sorted([*wf_dir.glob("*.yml"), *wf_dir.glob("*.yaml")]):
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            on = doc.get("on", doc.get(True))
+            if not (isinstance(on, dict) and "workflow_call" in on):
+                continue
+            for job_id, job in (doc.get("jobs") or {}).items():
+                runs_on = job.get("runs-on")
+                if runs_on is None or lint._literal_hosted(runs_on):
+                    continue
+                checked += 1
+                assert isinstance(runs_on, str), (path.name, job_id)
+                assert "vars." not in runs_on and "matrix." not in runs_on, (path.name, job_id)
+                refs = set(re.findall(r"inputs\.([A-Za-z_][A-Za-z0-9_-]*)", runs_on))
+                assert refs, (path.name, job_id, runs_on)
+                for ref in refs:
+                    assert lint.RUNNER_KEY_RE.search(ref) or ref in hosted_choice_inputs, (path.name, job_id, ref)
+                assert "|| 'ubuntu-" in runs_on, (path.name, job_id, runs_on)
+        assert checked > 0
+
+    def test_callee_with_no_local_caller_is_owned(self, tmp_path: Path) -> None:
+        callee = _wf(
+            {"j": _job("${{ inputs.runner }}", permissions=OIDC)},
+            on={"workflow_call": {"inputs": {"runner": {"type": "string", "default": "ubuntu-latest"}}}},
+        )
+        rc, out = _run_lint(tmp_path, {"callee.yml": callee})
+        assert rc == 1, out
+        assert "RED R5 OWNED-KEYED callee.yml:j:" in out
+
+    def test_warnings_leave_the_exit_code_unchanged(self, tmp_path: Path) -> None:
+        rc, out = _run_lint(
+            tmp_path,
+            {
+                "w1.yml": _wf({"j": _job("self-hosted", permissions={"contents": "write"})}),
+                "w2.yml": _wf({"j": _job("self-hosted")}),
+                "w3.yml": _wf({"j": _job("self-hosted", permissions={"contents": "read"})}, on="pull_request_target"),
+                "w4.yml": _wf({"j": _job("ubuntu-latest")}, on="pull_request_target"),
+            },
+        )
+        assert rc == 0, out
+        assert "WARN R5 OWNED-TOKEN w1.yml:j: write:contents" in out
+        assert "WARN R5 OWNED-TOKEN w2.yml:j: default-token" in out
+        assert "WARN R5 OWNED-PRT w3.yml:j:" in out
+        assert "w4.yml" not in out

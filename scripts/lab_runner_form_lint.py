@@ -2,8 +2,9 @@
 """Fail-closed lab-runner form lint for satellite repositories (H20 / F-A).
 
 Checks every workflow under .github/workflows/ (no network, no credentials, no
-GitHub API) and enforces three fail-closed rules on every workflow/job that
-references A8_LAB_RUNNER (in any letter case):
+GitHub API). R1, R3 and R4 are fail-closed rules on every workflow/job that
+references A8_LAB_RUNNER (in any letter case); R5 reads every job, however it is
+routed:
 
 R1 (PR-only form and no indirect routing):
   Every runs-on or with: value referencing A8_LAB_RUNNER must be the exact
@@ -31,6 +32,43 @@ R4 (No deploy keys, stored secrets, or environments on lab-routed jobs):
   40-hex-SHA-pinned satellite-ci-reusable.yml caller passing test_runs_on /
   keyless_runs_on may carry its own job-level `secrets:` map (workflow-level
   env and job-level `with:` are still scanned unconditionally).
+
+R5 (No credential on a runner that is not provably GitHub-hosted):
+  Every job in every workflow is classed HOSTED or OWNED, whatever variable,
+  label or group routes it. HOSTED only when its runs-on can reach nothing but
+  a GitHub-hosted runner: a label in R5_HOSTED_LABELS; a one-element list, or
+  a mapping with only `labels:`, holding one; or a `matrix.<key>` whose every
+  value (include entries too) is such a label. A job whose runs-on is
+  `inputs.<key>` is OWNED in its own file, since a caller in another
+  repository can set it to any label. A reusable caller (`uses:`) is OWNED
+  when its local callee runs any OWNED job under the caller's inputs; when it
+  calls a remote workflow other than a 40-hex-pinned reusable from this
+  repository; or when it passes such a pinned reusable a runner input (a key
+  naming runs_on / runs-on / runner, or a value naming a runner variable or
+  self-hosted) that is neither such a label nor empty. Everything else is
+  OWNED: any other expression (the PR-only form included, since it reaches
+  the lab on pull_request), any other label, self-hosted, a runner group, a
+  job with neither runs-on nor uses. A read key that differs from its
+  canonical name only by case (`Jobs:`, `ID-TOKEN`) is a harness error.
+  An OWNED job may hold none of these key classes:
+    oidc         id-token: write at job level, or inherited from the workflow
+                 level (write-all and an explicit null included);
+    store        any stored secret other than GITHUB_TOKEN, in the job or in
+                 the workflow-level env, or a job-level secrets: map;
+    inherit      secrets: inherit (no caller is exempt under R5);
+    environment  a job environment:;
+    app-pair     APP_ID / APP_PRIVATE_KEY;
+    deploy-role  github-actions-deploy.
+  Otherwise RED R5 OWNED-KEYED, naming file, job and key classes only, never a
+  stored secret's name.
+  WARN lines leave the exit code unchanged:
+    R5 OWNED-TOKEN  an OWNED job whose job token holds an explicit write scope
+                    (write:<scope>), or that sets no permissions at job or
+                    workflow level (default-token; not read for a
+                    workflow_call-only workflow, whose callers' grant governs);
+    R5 OWNED-PRT    an OWNED job in a pull_request_target workflow.
+  Not read here: a remote callee's own jobs, and a runner registered with a
+  hosted label name (a server-side invariant: no owned runner carries one).
 
 Usage:
   lab_runner_form_lint.py [--root DIR] [--report]
@@ -378,10 +416,259 @@ def lint_workflows(workflows: dict[str, dict]) -> tuple[list[str], list[str], li
     return r1_red, r3_red, r4_red, moved, keyed_moved
 
 
+# --- R5: no credential on a runner that is not provably GitHub-hosted ---
+
+# GitHub's standard hosted image labels, listed by name (no pattern): a label
+# missing here reads as OWNED, which fails closed.
+R5_HOSTED_LABELS = HOSTED_LABELS | frozenset(
+    {
+        "ubuntu-24.04-arm",
+        "ubuntu-22.04-arm",
+        "windows-latest",
+        "windows-2025",
+        "windows-2022",
+        "windows-11-arm",
+        "macos-latest",
+        "macos-15",
+        "macos-14",
+        "macos-13",
+        "macos-latest-large",
+        "macos-15-large",
+        "macos-14-large",
+        "macos-13-large",
+        "macos-latest-xlarge",
+        "macos-15-xlarge",
+        "macos-14-xlarge",
+        "macos-13-xlarge",
+    }
+)
+_IDENT = r"([A-Za-z_][A-Za-z0-9_-]*)"
+MATRIX_REF_RE = re.compile(r"\A" + re.escape(_OPEN) + r"\s*matrix\." + _IDENT + r"\s*\}\}\Z")
+INPUT_REF_RE = re.compile(r"\A" + re.escape(_OPEN) + r"\s*inputs\." + _IDENT + r"\s*\}\}\Z")
+RUNNER_KEY_RE = re.compile(r"runs[-_]?on|runner", re.IGNORECASE)
+RUNNER_HINT_RE = re.compile(r"vars\.\w*runner\w*|self-hosted", re.IGNORECASE)
+LOCAL_CALL_PREFIX = "./.github/workflows/"
+# A pinned reusable from this repository routes a runner only through inputs whose
+# names match RUNNER_KEY_RE (held by this repository's own test); an empty value
+# falls back to a hosted label there.
+SHARED_REUSABLE_RE = re.compile(
+    r"\Aautom8y/autom8y-workflows/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@[0-9a-f]{40}\Z"
+)
+PRT_EVENT = "pull_request_target"
+CALL_EVENT = "workflow_call"
+_MAX_CALL_DEPTH = 4
+_UNSET = object()
+
+
+def _literal_hosted(value: object) -> bool:
+    """A literal runs-on value that can reach only a GitHub-hosted runner."""
+    if isinstance(value, str):
+        return value in R5_HOSTED_LABELS
+    if isinstance(value, list):
+        return len(value) == 1 and isinstance(value[0], str) and value[0] in R5_HOSTED_LABELS
+    if isinstance(value, dict):
+        if set(value) != {"labels"}:
+            return False
+        labels = value["labels"]
+        return isinstance(labels, (str, list)) and _literal_hosted(labels)
+    return False
+
+
+def _matrix_hosted(job: dict, key: str) -> bool:
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    if not isinstance(matrix, dict):
+        return False
+    values: list[object] = []
+    if key in matrix:
+        base = matrix[key]
+        if not isinstance(base, list) or not base:
+            return False
+        values.extend(base)
+    include = matrix.get("include")
+    if include is not None:
+        if not isinstance(include, list):
+            return False
+        for entry in include:
+            if not isinstance(entry, dict):
+                return False
+            if key in entry:
+                values.append(entry[key])
+    return bool(values) and all(_literal_hosted(v) for v in values)
+
+
+def _declared_inputs(doc: dict) -> dict:
+    on = _on(doc)
+    call = on.get(CALL_EVENT) if isinstance(on, dict) else None
+    inputs = call.get("inputs") if isinstance(call, dict) else None
+    return inputs if isinstance(inputs, dict) else {}
+
+
+def _resolve_input(callee: dict, with_map: dict, key: str) -> object:
+    if key in with_map:
+        return with_map[key]
+    spec = _declared_inputs(callee).get(key)
+    if isinstance(spec, dict) and "default" in spec:
+        return spec["default"]
+    return _UNSET
+
+
+def _with_map(job: dict) -> dict:
+    value = job.get("with")
+    return value if isinstance(value, dict) else {}
+
+
+def _runs_on_hosted(job: dict, resolve_input) -> bool:
+    value = job.get("runs-on")
+    if _literal_hosted(value):
+        return True
+    if isinstance(value, str):
+        m = MATRIX_REF_RE.match(value)
+        if m:
+            return _matrix_hosted(job, m.group(1))
+        m = INPUT_REF_RE.match(value)
+        if m and resolve_input is not None:
+            return resolve_input(m.group(1))
+    return False
+
+
+def _job_owned(workflows: dict[str, dict], job: dict, resolve_input, depth: int) -> bool:
+    if "runs-on" in job:
+        return not _runs_on_hosted(job, resolve_input)
+    uses = job.get("uses")
+    if not isinstance(uses, str):
+        return True
+    with_map = _with_map(job)
+    if uses.startswith(LOCAL_CALL_PREFIX):
+        name = uses[len(LOCAL_CALL_PREFIX):]
+        callee = workflows.get(name)
+        if callee is None or depth >= _MAX_CALL_DEPTH:
+            return True
+
+        def callee_input(key: str) -> bool:
+            value = _resolve_input(callee, with_map, key)
+            return isinstance(value, str) and value in R5_HOSTED_LABELS
+
+        return any(
+            _job_owned(workflows, cjob, callee_input, depth + 1)
+            for cjob in jobs_of(callee, name).values()
+        )
+    if not SHARED_REUSABLE_RE.match(uses):
+        return True  # a remote callee whose runners are not read here
+    for key, val in with_map.items():
+        names_runner = bool(RUNNER_KEY_RE.search(str(key))) or bool(
+            RUNNER_HINT_RE.search(json.dumps(val, default=str))
+        )
+        if names_runner and not (_literal_hosted(val) or val == ""):
+            return True
+    return False
+
+
+def _top_job_owned(workflows: dict[str, dict], job: dict) -> bool:
+    """Class a job in its own file. An inputs.<key> runs-on is never hosted here:
+    a caller in another repository can set it to any label."""
+    return _job_owned(workflows, job, None, 0)
+
+
+_CANON_TOP = ("on", "name", "run-name", "permissions", "env", "defaults", "concurrency", "jobs")
+_CANON_JOB = (
+    "name", "needs", "if", "runs-on", "uses", "with", "secrets", "permissions", "environment",
+    "env", "steps", "strategy", "container", "services", "outputs", "timeout-minutes",
+    "continue-on-error", "concurrency", "defaults",
+)
+
+
+def _case_variant(keys: object, canon: tuple[str, ...]) -> str | None:
+    for key in keys:
+        if isinstance(key, str) and key not in canon and key.lower() in canon:
+            return key
+    return None
+
+
+def _check_key_case(workflows: dict[str, dict]) -> None:
+    """Fail closed on a read key that differs from its canonical name only by case."""
+    for wf, doc in sorted(workflows.items()):
+        bad = _case_variant(doc.keys(), _CANON_TOP)
+        perm_maps = [doc.get("permissions")]
+        for job_id, job in jobs_of(doc, wf).items():
+            bad = bad or _case_variant(job.keys(), _CANON_JOB)
+            perm_maps.append(job.get("permissions"))
+        for perms in perm_maps:
+            if isinstance(perms, dict):
+                bad = bad or next((k for k in perms if isinstance(k, str) and k != k.lower()), None)
+        if bad:
+            raise HarnessError(f"{wf}: key {bad!r} differs from its canonical name only by case")
+
+
+def _owned_key_classes(doc: dict, job: dict) -> list[str]:
+    classes: set[str] = set()
+    if id_token_write(doc, job):
+        classes.add("oidc")
+    if "permissions" not in job and "permissions" in doc and doc["permissions"] is None:
+        classes.add("oidc")  # an explicit null at workflow level fails closed
+    for hit in _job_disallowed_keys(doc, job, []):
+        if hit == "job-secrets":
+            inherit = str(job.get("secrets")).strip().lower() == "inherit"
+            classes.add("inherit" if inherit else "store")
+        elif hit.startswith("secrets"):
+            classes.add("store")
+        else:
+            classes.add(hit)
+    wf_env = doc.get("env")
+    if wf_env is not None and not isinstance(wf_env, dict):
+        # A workflow env given as an expression: scan it whole.
+        for expr in _expressions({"env": wf_env}):
+            for m in STORE_RE.finditer(expr):
+                if (m.group("name") or "").upper() != JOB_TOKEN:
+                    classes.add("store")
+    return sorted(classes)
+
+
+def _token_warnings(doc: dict, job: dict) -> list[str]:
+    if "permissions" in job:
+        perms = job["permissions"]
+    elif "permissions" in doc:
+        perms = doc["permissions"]
+    else:
+        return [] if _event_names(doc) == [CALL_EVENT] else ["default-token"]
+    if isinstance(perms, dict):
+        return sorted(
+            f"write:{k}" for k, v in perms.items() if str(v) == "write" and str(k) != "id-token"
+        )
+    return []
+
+
+def lint_owned(workflows: dict[str, dict]) -> tuple[list[str], list[str], int]:
+    """Return (r5_red, r5_warn, owned_count)."""
+    _check_key_case(workflows)
+    red: list[str] = []
+    warn: list[str] = []
+    owned = 0
+    for wf, doc in sorted(workflows.items()):
+        prt = PRT_EVENT in _event_names(doc)
+        for job_id, job in sorted(jobs_of(doc, wf).items()):
+            if not _top_job_owned(workflows, job):
+                continue
+            owned += 1
+            classes = _owned_key_classes(doc, job)
+            if classes:
+                red.append(
+                    f"R5 OWNED-KEYED {wf}:{job_id}: a job not provably on a GitHub-hosted "
+                    f"runner holds {', '.join(classes)}"
+                )
+            token = _token_warnings(doc, job)
+            if token:
+                warn.append(f"R5 OWNED-TOKEN {wf}:{job_id}: {', '.join(token)}")
+            if prt:
+                warn.append(f"R5 OWNED-PRT {wf}:{job_id}: pull_request_target on a job not provably hosted")
+    return red, warn, owned
+
+
 def run(root: Path, report: bool = False, out=sys.stdout) -> int:
     try:
         workflows = load_workflows(root)
         r1, r3, r4, moved, keyed = lint_workflows(workflows)
+        r5, warns, owned = lint_owned(workflows)
     except HarnessError as exc:
         print(f"HARNESS: {exc}", file=out)
         return 2
@@ -389,16 +676,23 @@ def run(root: Path, report: bool = False, out=sys.stdout) -> int:
     if report:
         print(
             f"scanned {len(workflows)} workflow(s) under {root / WF_REL}: "
-            f"{moved} lab-runner job(s), {keyed} id-token:write lab-runner job(s)",
+            f"{moved} lab-runner job(s), {keyed} id-token:write lab-runner job(s), "
+            f"{owned} job(s) not provably hosted",
             file=out,
         )
-    for line in r1 + r3 + r4:
+    for line in r1 + r3 + r4 + r5:
         print(f"RED {line}", file=out)
+    for line in warns:
+        print(f"WARN {line}", file=out)
 
-    summary = f"moved jobs {moved}, keyed moved jobs {keyed}, workflows {len(workflows)}"
-    if r1 or r3 or r4:
+    summary = (
+        f"moved jobs {moved}, keyed moved jobs {keyed}, owned jobs {owned}, "
+        f"warnings {len(warns)}, workflows {len(workflows)}"
+    )
+    if r1 or r3 or r4 or r5:
         print(
-            f"lab-runner-form-lint: RED ({len(r1)} R1, {len(r3)} R3, {len(r4)} R4; {summary})",
+            f"lab-runner-form-lint: RED ({len(r1)} R1, {len(r3)} R3, {len(r4)} R4, "
+            f"{len(r5)} R5; {summary})",
             file=out,
         )
         return 1
