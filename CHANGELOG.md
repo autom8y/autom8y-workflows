@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Lab-runner lint R5: no credential on a runner that is not provably GitHub-hosted.**
+  `scripts/lab_runner_form_lint.py` (and its copy in `security-lab-runner-lint.yml`) now
+  reads every job, however it is routed. A job counts as hosted only when its `runs-on` can
+  reach nothing but a GitHub-hosted runner (a standard hosted label, or a matrix of
+  them); a job routed by a reusable workflow's input never does. Any other job may hold no id-token
+  (job level or inherited), no stored secret but `GITHUB_TOKEN`, no `secrets:` map or
+  `inherit`, no environment, no App key pair and no deploy role, or it reads
+  `RED R5 OWNED-KEYED`, naming file, job and key class only. A job-token write scope, the
+  repository default token, and `pull_request_target` on such a job print `WARN` lines and
+  leave the exit code unchanged. R1, R3 and R4 are unchanged, but a job they admit (a keyed
+  job on the pull-request-only form, or the pinned satellite caller's `secrets:` map) can
+  now read RED under R5. Callers pinned to an older sha are unaffected until they bump the
+  pin.
+  R5 detects drift in workflow text; it is not the control that keeps credentials off a
+  runner. It is advisory unless the calling check is made required, and a pull request can
+  edit a workflow and its caller together. "Hosted" is read by label name alone: it assumes
+  no self-hosted runner is registered with any label in `R5_HOSTED_LABELS` (the trusted set,
+  listed in the script), which runner registration must guarantee. Runner-group repository
+  access, required status checks and identity-provider trust conditions are the controls
+  R5 sits on top of.
+- **Lab-runner lint: an admitted-jobs list for R5.** A calling repository may list
+  reviewed jobs in `.github/owned-runner-admitted.yml`. One row admits one job, and fixes
+  the key classes it holds, its `runs-on` text or the workflow it calls with every input,
+  the repository's owner, a different reviewer and the review date (format and limits in the
+  script's docstring). A job with a matrix cannot be admitted. A key
+  beyond the row reads `RED R5 OWNED-KEYED`; a row that no longer matches its job reads
+  `RED R5 ADMIT-STALE`; a malformed file exits 2. With no file, nothing is admitted. R1, R3
+  and R4 still apply to a listed job. The file records a review without proving one
+  happened, so protect it by review, and include it in any path filter on the calling
+  workflow: otherwise removing a row runs no check.
+- **Lab-runner lint reads more strictly.** R5 counts an id-token that a called workflow's
+  job inherits from a caller in the same repository, and deploy-role text anywhere in a job
+  that holds another credential, or in its workflow's own keys. A workflow with a repeated key, a merge key, or a job id
+  YAML does not read as text exits 2. Control characters in file text are escaped in output.
+
 ### Changed
 - **Gitleaks scans a pull request's own commits, and fails on them.**
   `security-gitleaks.yml` now scans only the change's commits on `pull_request` and
