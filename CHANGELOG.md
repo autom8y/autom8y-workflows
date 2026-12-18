@@ -44,6 +44,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   YAML does not read as text exits 2. Control characters in file text are escaped in output.
 
 ### Changed
+- **satellite-ci-reusable.yml binds the AWS account before every role assumption.**
+  `vars.AWS_ACCOUNT_ID` resolves to the caller's variables, and a repository variable
+  outranks the org's. lint, test, integration, convention-check and spec-check now check out
+  `.github/scripts/bind_aws_account.py` and `.github/lock-sources/policy.json` at
+  `inputs.autom8y_workflows_sha`, and before their `configure-aws-credentials` step require
+  the variable's sha256 to equal the policy's `account_sha256` (the pin the lock-sources job
+  already checks). Empty or another account fails the job before any OIDC token is
+  requested. Callers pinned to an older sha are unaffected until they bump the pin.
 - **Gitleaks scans a pull request's own commits, and fails on them.**
   `security-gitleaks.yml` now scans only the change's commits on `pull_request` and
   `merge_group` (`git log <head> ^origin/<base branch>` through `--log-opts`; the event's
