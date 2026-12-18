@@ -44,6 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   YAML does not read as text exits 2. Control characters in file text are escaped in output.
 
 ### Changed
+- **Lab-runner lint R1 admits a fixed lab-runner list.** `scripts/lab_runner_form_lint.py`
+  (and its copy in `security-lab-runner-lint.yml`) now also accepts the pull-request-only
+  form that checks the variable against a label list first:
+  `github.event_name == 'pull_request' && contains(fromJSON('["a8-lab","a8-pr"]'), vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || '<hosted label>'`
+  (autom8y-data#772). The list must be a compact JSON array of one or more distinct labels,
+  each in `LAB_RUNNER_ALLOW` (`a8-lab`, `a8-pr`), held in the script. Every other fromJSON
+  form, a label outside that set, an empty list, a missing or moved guard, swapped operands,
+  `pull_request_target`, a fallback that is not a known hosted label, extra clauses and
+  letter-case variants still read `RED R1`. R3, R4 and R5 are unchanged.
 - **satellite-ci-reusable.yml binds the AWS account before every role assumption.**
   `vars.AWS_ACCOUNT_ID` resolves to the caller's variables, and a repository variable
   outranks the org's. lint, test, integration, convention-check and spec-check now check out

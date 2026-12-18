@@ -33,16 +33,23 @@ jobs:
           routed:
 
           R1 (PR-only form and no indirect routing):
-            Every runs-on or with: value referencing A8_LAB_RUNNER must be the exact
-            PR-only GitHub Actions expression:
+            Every runs-on or with: value referencing A8_LAB_RUNNER must be one of two
+            exact PR-only GitHub Actions expressions:
                 github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<fallback>'
-            wrapped in standard GitHub Actions expression braces, where <fallback> is a
-            known GitHub-hosted Linux label (or '' for a reusable workflow `with:` input
-            that falls back to a hosted label when empty).
-            The retired plain form (`vars.A8_LAB_RUNNER || '<hosted>'`), JSON-array /
-            fromJSON forms, pull_request_target, swapped operators, strategy matrix
-            references, and indirect references anywhere else in a workflow (outputs,
-            env, steps, etc.) all fail closed (RED R1).
+                github.event_name == 'pull_request' && contains(fromJSON('<labels>'), vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || '<fallback>'
+            each wrapped in standard GitHub Actions expression braces with single spaces
+            as shown, where <fallback> is a known GitHub-hosted Linux label (or '' for a
+            reusable workflow `with:` input that falls back to a hosted label when empty).
+            In the second (allow-list) form, <labels> is a compact JSON array literal
+            (no spaces, no escapes) of one or more distinct strings, each in
+            LAB_RUNNER_ALLOW (a8-lab, a8-pr), so the variable reaches the lab only when
+            it names a listed label.
+            The retired plain form (`vars.A8_LAB_RUNNER || '<hosted>'`), any other
+            fromJSON form (fromJSON(vars.X) included), a label outside LAB_RUNNER_ALLOW
+            or an empty label list, any other letter case, pull_request_target, swapped
+            operators or operands, extra clauses, strategy matrix references, and
+            indirect references anywhere else in a workflow (outputs, env, steps, etc.)
+            all fail closed (RED R1).
 
           R3 (No identity token on lab off pull_request — CRITIC-F2C F-A):
             Any job referencing A8_LAB_RUNNER whose effective permissions include
@@ -168,6 +175,21 @@ jobs:
           )
           PR_FORM_TEXT = (
               f"{_OPEN} github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<hosted label>' }}"
+          )
+          # The allow-list form (autom8y-data#772): the variable reaches the lab only when it
+          # names a label in this fixed set. The set lives here, not in any variable.
+          LAB_RUNNER_ALLOW = frozenset({"a8-lab", "a8-pr"})
+          ALLOW_FORM_RE = re.compile(
+              r"\A"
+              + re.escape(_OPEN)
+              + r" github\.event_name == 'pull_request'"
+              + r" && contains\(fromJSON\('([^']*)'\), vars\.A8_LAB_RUNNER\)"
+              + r" && vars\.A8_LAB_RUNNER \|\| '([^'\s]*)' \}\}\Z"
+          )
+          ALLOW_FORM_TEXT = (
+              _OPEN
+              + " github.event_name == 'pull_request' && contains(fromJSON('<labels>'), "
+              + "vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || '<hosted label>' }}"
           )
 
           STORE_RE = re.compile(
@@ -344,18 +366,45 @@ jobs:
               return isinstance(perms, dict) and str(perms.get("id-token")) == "write"
 
 
+          def _allow_list_fault(literal: str) -> str | None:
+              """Why the allow-list form's JSON literal is refused, or None."""
+              try:
+                  labels = json.loads(literal)
+              except (ValueError, RecursionError):
+                  return "label list is not a JSON array"
+              if not isinstance(labels, list) or not labels:
+                  return "label list must be a non-empty JSON array"
+              if not all(isinstance(label, str) for label in labels):
+                  return "label list must hold strings only"
+              if len(set(labels)) != len(labels):
+                  return "label list repeats a label"
+              if json.dumps(labels, separators=(",", ":")) != literal:
+                  return "label list must be compact JSON with no spaces or escapes"
+              outside = sorted(set(labels) - LAB_RUNNER_ALLOW)
+              if outside:
+                  return f"label(s) {', '.join(map(repr, outside))} outside {sorted(LAB_RUNNER_ALLOW)}"
+              return None
+
+
           def _valid_pr_form(value: object, *, allow_empty_fallback: bool) -> tuple[bool, str]:
               if not isinstance(value, str):
                   return False, "not a string"
               match = PR_FORM_RE.match(value)
               if match:
                   fallback = match.group(1)
+              else:
+                  allow = ALLOW_FORM_RE.match(value)
+                  fault = _allow_list_fault(allow.group(1)) if allow else None
+                  if fault:
+                      return False, fault
+                  fallback = allow.group(2) if allow else None
+              if fallback is not None:
                   if fallback in HOSTED_LABELS or (allow_empty_fallback and fallback == ""):
                       return True, fallback
                   return False, f"unknown fallback label {fallback!r}"
               if RETIRED_FORM_RE.match(value):
                   return False, "retired plain form sends non-PR events to the lab"
-              return False, f"must be {PR_FORM_TEXT}"
+              return False, f"must be {PR_FORM_TEXT} or {ALLOW_FORM_TEXT}"
 
 
           def _scan_mapping_for_deploy_role(mapping: object, hits: set[str]) -> None:

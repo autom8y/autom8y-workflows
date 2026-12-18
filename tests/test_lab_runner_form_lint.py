@@ -456,6 +456,224 @@ SECOND_LAB_FORM = (
     "&& vars.SECOND_LAB_RUNNER || 'ubuntu-slim' }}"
 )
 
+ALLOW_LABELS = '["a8-lab","a8-pr"]'
+GUARD = "github.event_name == 'pull_request'"
+CONTAINS = "contains(fromJSON('" + ALLOW_LABELS + "'), vars.A8_LAB_RUNNER)"
+BACKSLASH = chr(92)
+
+
+def _expr(body: str) -> str:
+    return "${{ " + body + " }}"
+
+
+def _allow(labels: str = ALLOW_LABELS, fallback: str = "ubuntu-24.04") -> str:
+    """The R1 allow-list form, filled with the given label literal and fallback."""
+    return _expr(
+        f"{GUARD} && contains(fromJSON('{labels}'), vars.A8_LAB_RUNNER) "
+        f"&& vars.A8_LAB_RUNNER || '{fallback}'"
+    )
+
+
+ALLOW_772 = _allow()
+SHARED_GITLEAKS = (
+    "autom8y/autom8y-workflows/.github/workflows/security-gitleaks.yml"
+    "@e6cf296360ff3eed29971ba673dc4b99d12802c4"
+)
+
+
+class TestR1AllowListForm:
+    def test_helper_builds_the_772_form_byte_for_byte(self) -> None:
+        assert ALLOW_772 == (
+            "${{ github.event_name == 'pull_request' && "
+            "contains(fromJSON('[\"a8-lab\",\"a8-pr\"]'), vars.A8_LAB_RUNNER) && "
+            "vars.A8_LAB_RUNNER || 'ubuntu-24.04' }}"
+        )
+
+    def test_allow_set_is_fixed_in_the_lint(self) -> None:
+        assert lint.LAB_RUNNER_ALLOW == frozenset({"a8-lab", "a8-pr"})
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(ALLOW_772, id="772-form"),
+            pytest.param(_allow('["a8-pr","a8-lab"]'), id="reordered"),
+            pytest.param(_allow('["a8-lab"]'), id="one-label"),
+            pytest.param(_allow('["a8-pr"]', "ubuntu-latest"), id="other-label-other-fallback"),
+            pytest.param(_allow(fallback="ubuntu-slim"), id="slim-fallback"),
+        ],
+    )
+    def test_allow_list_form_is_green(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf(
+            {"j": _job(runs_on)}, on=["pull_request", "push"], permissions={"contents": "read"}
+        )
+        rc, out = _run_lint(tmp_path, {"lint-guards.yml": body})
+        assert rc == 0, out
+        assert "lab-runner-form-lint: GREEN (moved jobs 1," in out
+
+    def test_allow_list_form_in_a_with_input_takes_an_empty_fallback(self, tmp_path: Path) -> None:
+        good = _wf(
+            {"scan": {"uses": SHARED_GITLEAKS, "with": {"runs_on": _allow(fallback="")}}},
+            permissions={"contents": "read"},
+        )
+        rc, out = _run_lint(tmp_path, {"sat.yml": good})
+        assert rc == 0, out
+
+        bad = _wf(
+            {"scan": {"uses": SHARED_GITLEAKS, "with": {"runs_on": _allow('["a8-lab","ci-vm"]', "")}}},
+            permissions={"contents": "read"},
+        )
+        rc, out = _run_lint(tmp_path, {"sat.yml": bad})
+        assert rc == 1, out
+        assert "RED R1 FORM sat.yml:scan with.runs_on:" in out
+
+    def test_keyed_allow_list_job_reads_like_the_pr_only_form(self, tmp_path: Path) -> None:
+        good = _wf({"j": _job(ALLOW_772)}, on=["pull_request", "push"], permissions=OIDC)
+        rc, out = _run_lint(tmp_path, {"k.yml": good})
+        assert rc == 1, out
+        assert "RED (0 R1, 0 R3, 0 R4, 1 R5;" in out
+
+        bad = _wf(
+            {"j": _job(_allow('["a8-lab","ci-vm"]'))}, on=["pull_request", "push"], permissions=OIDC
+        )
+        rc, out = _run_lint(tmp_path, {"k.yml": bad})
+        assert rc == 1, out
+        assert "RED R1 FORM k.yml:j:" in out and "RED R3 KEYED-NONPR k.yml:j:" in out
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            # fromJSON over a variable, or with no allow-list check
+            pytest.param(
+                _expr(
+                    f"{GUARD} && contains(fromJSON(vars.A8_LAB_ALLOW), vars.A8_LAB_RUNNER) "
+                    "&& vars.A8_LAB_RUNNER || 'ubuntu-24.04'"
+                ),
+                id="fromjson-of-a-variable",
+            ),
+            pytest.param(
+                _expr(f"{GUARD} && fromJSON(vars.A8_LAB_RUNNER) || 'ubuntu-24.04'"),
+                id="fromjson-of-the-runner-variable",
+            ),
+            # labels outside the fixed set, and malformed label lists
+            pytest.param(_allow('["a8-lab","self-hosted"]'), id="label-self-hosted"),
+            pytest.param(_allow('["ci-vm"]'), id="label-ci-vm"),
+            pytest.param(_allow('["a8-lab","a8-pr","ci-vm"]'), id="label-beyond-set"),
+            pytest.param(_allow("[]"), id="empty-array"),
+            pytest.param(_allow(""), id="empty-literal"),
+            pytest.param(_allow("a8-lab"), id="not-json"),
+            pytest.param(_allow('"a8-lab"'), id="json-string"),
+            pytest.param(_allow('{"a8-lab":1}'), id="json-object"),
+            pytest.param(_allow('["a8-lab",1]'), id="number-element"),
+            pytest.param(_allow('["a8-lab",null]'), id="null-element"),
+            pytest.param(_allow('[["a8-lab"]]'), id="nested-array"),
+            pytest.param(_allow('["a8-lab","a8-lab"]'), id="duplicate-label"),
+            pytest.param(_allow('["a8-lab", "a8-pr"]'), id="spaced-json"),
+            pytest.param(_allow('["' + BACKSLASH + 'u00618-lab"]'), id="escaped-label"),
+            pytest.param(_allow("[\"a8-lab\",\"a8''pr\"]"), id="quote-in-literal"),
+            # missing or misplaced PR guard, swapped operands, pull_request_target
+            pytest.param(_expr(f"{CONTAINS} && vars.A8_LAB_RUNNER || 'ubuntu-24.04'"), id="no-pr-guard"),
+            pytest.param(
+                _expr(f"{CONTAINS} && {GUARD} && vars.A8_LAB_RUNNER || 'ubuntu-24.04'"),
+                id="guard-after-contains",
+            ),
+            pytest.param(
+                _expr(
+                    f"{GUARD} && contains(vars.A8_LAB_RUNNER, fromJSON('{ALLOW_LABELS}')) "
+                    "&& vars.A8_LAB_RUNNER || 'ubuntu-24.04'"
+                ),
+                id="contains-operands-swapped",
+            ),
+            pytest.param(
+                _expr(f"'pull_request' == github.event_name && {CONTAINS} && vars.A8_LAB_RUNNER || 'ubuntu-24.04'"),
+                id="guard-operands-swapped",
+            ),
+            pytest.param(
+                _expr(f"{GUARD} && vars.A8_LAB_RUNNER && {CONTAINS} || 'ubuntu-24.04'"),
+                id="value-before-contains",
+            ),
+            pytest.param(
+                _expr(f"'ubuntu-24.04' || {GUARD} && {CONTAINS} && vars.A8_LAB_RUNNER"),
+                id="fallback-first",
+            ),
+            pytest.param(
+                ALLOW_772.replace("'pull_request'", "'pull_request_target'"), id="pull-request-target"
+            ),
+            pytest.param(ALLOW_772.replace(" == ", " != "), id="negated-guard"),
+            pytest.param(
+                _expr(f"{GUARD} || {CONTAINS} && vars.A8_LAB_RUNNER || 'ubuntu-24.04'"), id="or-for-and"
+            ),
+            # fallback not a known hosted label
+            pytest.param(_allow(fallback="self-hosted"), id="fallback-self-hosted"),
+            pytest.param(_allow(fallback="a8-lab"), id="fallback-lab-label"),
+            pytest.param(_allow(fallback="custom-hosted"), id="fallback-custom"),
+            pytest.param(_allow(fallback=""), id="empty-fallback-on-runs-on"),
+            # extra clauses or text
+            pytest.param(
+                _expr(f"{GUARD} && {CONTAINS} && vars.A8_LAB_RUNNER || 'ubuntu-24.04' || 'ubuntu-latest'"),
+                id="second-fallback",
+            ),
+            pytest.param(
+                _expr(f"{GUARD} && github.actor != 'x' && {CONTAINS} && vars.A8_LAB_RUNNER || 'ubuntu-24.04'"),
+                id="extra-clause",
+            ),
+            pytest.param(
+                _expr(f"{GUARD} && {CONTAINS} && {CONTAINS} && vars.A8_LAB_RUNNER || 'ubuntu-24.04'"),
+                id="second-contains",
+            ),
+            pytest.param(
+                _expr(f"({GUARD} && {CONTAINS}) && vars.A8_LAB_RUNNER || 'ubuntu-24.04'"), id="parenthesized"
+            ),
+            pytest.param(
+                _expr(f"{GUARD} && {CONTAINS} && vars.OTHER_RUNNER || 'ubuntu-24.04'"), id="other-variable-routes"
+            ),
+            pytest.param(
+                ALLOW_772.replace("vars.A8_LAB_RUNNER)", "vars.OTHER_RUNNER)"), id="other-variable-checked"
+            ),
+            pytest.param(ALLOW_772 + " ", id="trailing-space"),
+            pytest.param(ALLOW_772.replace("&& contains", "&&  contains"), id="double-space"),
+            # letter-case variants
+            pytest.param(ALLOW_772.replace("vars.A8_LAB_RUNNER", "vars.a8_lab_runner"), id="lower-variable"),
+            pytest.param(
+                ALLOW_772.replace("vars.A8_LAB_RUNNER)", "vars.a8_lab_runner)"), id="lower-variable-in-contains"
+            ),
+            pytest.param(ALLOW_772.replace("vars.", "VARS."), id="upper-vars"),
+            pytest.param(ALLOW_772.replace("fromJSON", "FROMJSON"), id="upper-fromjson"),
+            pytest.param(ALLOW_772.replace("fromJSON", "fromjson"), id="lower-fromjson"),
+            pytest.param(ALLOW_772.replace("contains(", "Contains("), id="title-contains"),
+            pytest.param(ALLOW_772.replace("'pull_request'", "'PULL_REQUEST'"), id="upper-event"),
+            pytest.param(ALLOW_772.replace("github.event_name", "GITHUB.EVENT_NAME"), id="upper-context"),
+            pytest.param(_allow('["A8-LAB","a8-pr"]'), id="upper-label"),
+            pytest.param(_allow(fallback="Ubuntu-24.04"), id="upper-fallback"),
+        ],
+    )
+    def test_looser_allow_list_forms_read_red_r1(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf({"j": _job(runs_on)}, permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"bad.yml": body})
+        assert rc == 1, out
+        assert "RED R1 FORM bad.yml:j:" in out
+
+    @pytest.mark.parametrize(
+        ("labels", "reason"),
+        [
+            ('["a8-lab","ci-vm"]', "outside"),
+            ("[]", "non-empty"),
+            ('["a8-lab",1]', "strings only"),
+            ('["a8-pr","a8-pr"]', "repeats"),
+            ('["a8-lab", "a8-pr"]', "compact"),
+            ('["' + BACKSLASH + 'u00618-lab"]', "compact"),
+            ("a8-lab", "not a JSON array"),
+        ],
+    )
+    def test_each_label_list_fault_names_its_reason(self, labels: str, reason: str) -> None:
+        ok, detail = lint._valid_pr_form(_allow(labels), allow_empty_fallback=False)
+        assert not ok and reason in detail, detail
+
+    def test_case_variant_runs_on_key_fails_closed(self, tmp_path: Path) -> None:
+        body = _wf({"j": {"Runs-On": ALLOW_772, "steps": [{"run": "echo x"}]}})
+        rc, out = _run_lint(tmp_path, {"case.yml": body})
+        assert rc == 2, out
+        assert "HARNESS:" in out and "only by case" in out
+
 
 class TestRuleR5:
     @pytest.mark.parametrize(
