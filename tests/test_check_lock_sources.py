@@ -2082,5 +2082,121 @@ class CiJob(unittest.TestCase):
                 import yaml  # type: ignore[import-untyped]  # noqa: F401
 
 
+# --- AWS account binding: every role assumption is bound to policy.json's pin ------------
+
+BIND_SCRIPT = REPO_ROOT / ".github" / "scripts" / "bind_aws_account.py"
+BIND_ENV = "BIND_AWS_ACCOUNT_ID"
+_ACCOUNT_VAR = "${{ vars.AWS_ACCOUNT_ID }}"
+_ROLE_MARK = "role-to-assume: arn:aws:iam::" + _ACCOUNT_VAR + ":"
+_BIND_STEP = "      - name: Bind the AWS account to the pinned hash"
+_PIN_STEP = "      - name: Checkout the AWS account pin (autom8y-workflows policy.json)"
+_PIN_DIR = ".aws-account-pin"
+_BIND_SPARSE = (".github/scripts/bind_aws_account.py", ".github/lock-sources/policy.json")
+_BIND_RUN = (
+    f"python3 -I {_PIN_DIR}/.github/scripts/bind_aws_account.py {_PIN_DIR}/.github/lock-sources/policy.json\n"
+    f"rm -rf {_PIN_DIR}\n"
+)
+
+
+def _unbound_roles(lines: list[str]) -> tuple[int, list[str]]:
+    """(role lines naming vars.AWS_ACCOUNT_ID, those not preceded in their job by pin then binding)."""
+    total, unbound = 0, []
+    for name in _job_names(lines):
+        start = lines.index(f"  {name}:")
+        end = next((i for i in range(start + 1, len(lines)) if re.fullmatch(r"  [A-Za-z0-9_-]+:", lines[i])), len(lines))
+        job = lines[start:end]
+        starts = [i for i, l in enumerate(job) if l.startswith("      - ")]
+        blocks = [(s, job[s:e]) for s, e in zip(starts, starts[1:] + [len(job)])]
+        for idx, line in enumerate(job):
+            if _ROLE_MARK not in line:
+                continue
+            total += 1
+            before = [b for s, b in blocks if s < idx and not any(_ROLE_MARK in x for x in b)]
+            pins = [k for k, b in enumerate(before) if b[0] == _PIN_STEP]
+            binds = [k for k, b in enumerate(before) if b[0] == _BIND_STEP]
+            if not (pins and binds and min(pins) < max(binds)):
+                unbound.append(f"{name}: {line.strip()}")
+    return total, unbound
+
+
+class AwsAccountBinding(unittest.TestCase):
+    """bind_aws_account.py and its wiring: a caller-side AWS_ACCOUNT_ID cannot redirect a role."""
+
+    def bind(self, account: str | None, policy: dict | str | None = None) -> subprocess.CompletedProcess[str]:
+        env = {k: v for k, v in _clean_env().items() if k != BIND_ENV}
+        if account is not None:
+            env[BIND_ENV] = account
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            if policy is not None:
+                path.write_text(policy if isinstance(policy, str) else json.dumps(policy), encoding="utf-8")
+            result = subprocess.run([sys.executable, "-I", str(BIND_SCRIPT), str(path)], env=env,
+                                    capture_output=True, text=True, timeout=60, check=False)
+        out = result.stdout + result.stderr
+        for value in (FAKE_ACCOUNT, OTHER_ACCOUNT, TEST_POLICY["account_sha256"], _real_policy()["account_sha256"]):
+            self.assertNotIn(value, out)
+        return result
+
+    def test_matching_account_passes(self) -> None:
+        result = self.bind(FAKE_ACCOUNT, TEST_POLICY)
+        self.assertEqual(result.returncode, 0, msg=result.stdout)
+        self.assertIn("matches the account_sha256 pinned in policy.json", result.stdout)
+
+    def test_other_empty_unset_or_non_ascii_account_fails_closed(self) -> None:
+        for label, account in (("other", OTHER_ACCOUNT), ("empty", ""), ("unset", None),
+                               ("padded", FAKE_ACCOUNT + " "), ("non-ascii", FAKE_ACCOUNT[:-1] + chr(0x661))):
+            with self.subTest(account=label):
+                result = self.bind(account, TEST_POLICY)
+                self.assertEqual(result.returncode, 1, msg=result.stdout)
+                self.assertIn("::error::vars.AWS_ACCOUNT_ID", result.stdout)
+                self.assertIn("refusing before any AWS role is assumed", result.stdout)
+
+    def test_missing_or_malformed_policy_exits_2(self) -> None:
+        good = TEST_POLICY["account_sha256"]
+        for label, policy in (("missing", None), ("not json", "{"), ("not an object", "[]"),
+                              ("no pin", {"_owner": "x", "repositories": {}}),
+                              ("upper", {**TEST_POLICY, "account_sha256": good.upper()}),
+                              ("short", {**TEST_POLICY, "account_sha256": good[:-1]})):
+            with self.subTest(policy=label):
+                self.assertEqual(self.bind(FAKE_ACCOUNT, policy).returncode, 2)
+
+    def test_the_real_policy_is_read_and_a_synthetic_account_refused(self) -> None:
+        result = self.bind(FAKE_ACCOUNT, POLICY.read_text(encoding="utf-8"))
+        self.assertEqual(result.returncode, 1, msg=result.stdout)
+
+    def test_every_role_assumption_is_bound(self) -> None:
+        lines = _lines(WORKFLOW)
+        total, unbound = _unbound_roles(lines)
+        self.assertGreater(total, 0)
+        self.assertEqual(unbound, [])
+        with self.subTest(check="must-find control: a binding removed is caught"):
+            cut = max(i for i, l in enumerate(lines) if l == _BIND_STEP)
+            end = next(i for i in range(cut + 1, len(lines)) if lines[i].startswith("      - "))
+            self.assertEqual(len(_unbound_roles(lines[:cut] + lines[end:])[1]), 2)
+
+    def test_binding_steps_read_the_pin_unconditionally_through_env(self) -> None:
+        for name in _job_names(_lines(WORKFLOW)):
+            job = _job_lines(WORKFLOW, name)
+            if not any(_ROLE_MARK in l for l in job):
+                continue
+            with self.subTest(job=name):
+                pins = [s for s in _steps(job) if s[0] == _PIN_STEP]
+                binds = [s for s in _steps(job) if s[0] == _BIND_STEP]
+                self.assertEqual((len(pins), len(binds)), (1, 1))
+                pin, bind = pins[0], binds[0]
+                self.assertEqual(_field(pin, "repository"), "autom8y/autom8y-workflows")
+                self.assertEqual(_field(pin, "ref"), "${{ inputs.autom8y_workflows_sha }}")
+                self.assertEqual(_field(pin, "path"), _PIN_DIR)
+                self.assertEqual(_field(pin, "persist-credentials"), "false")
+                self.assertEqual(sorted(_sparse_paths(pin)), sorted(_BIND_SPARSE))
+                self.assertEqual(_field(bind, BIND_ENV), _ACCOUNT_VAR)
+                self.assertEqual(_run_block(bind), _BIND_RUN)
+                for block in (pin, bind):
+                    self.assertEqual(_fields(block, "if"), [])
+                    self.assertEqual(_fields(block, "continue-on-error"), [])
+        for rel in _BIND_SPARSE:
+            self.assertTrue((REPO_ROOT / rel).is_file(), msg=rel)
+
+
 if __name__ == "__main__":
     unittest.main()
