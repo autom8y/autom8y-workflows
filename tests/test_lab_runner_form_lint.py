@@ -1307,3 +1307,206 @@ class TestHiddenContent:
             out += more
         assert not any(line.startswith("::") for line in out.splitlines())
         assert lint._plain("RED a##[stop-commands]b\n::c") == "RED a## [stop-commands]b\\n::c"
+
+
+LIT_TERMS = (
+    "github.run_attempt == 1 && github.event_name == 'pull_request' && "
+    "github.event.pull_request.head.repo.full_name == github.repository"
+)
+LIT_FORM = "${{ vars.A8_LAB_RUNNER == 'ci-vm' && " + LIT_TERMS + " && 'ci-vm' || 'ubuntu-latest' }}"
+LIT_FORM_1A = LIT_FORM.replace("vars.A8_LAB_RUNNER ", "vars.A8_LAB_RUNNER_1A ")
+ATTEMPT = "github.run_attempt == 1"
+EVENT = "github.event_name == 'pull_request'"
+SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
+
+
+class TestR1LiteralLabelForm:
+    """The variable is compared with a literal label and the same literal is emitted."""
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(LIT_FORM, id="first-name"),
+            pytest.param(LIT_FORM_1A, id="second-name"),
+            pytest.param(LIT_FORM.replace("ubuntu-latest", "ubuntu-slim"), id="slim-fallback"),
+            pytest.param(PR_FORM, id="shorter-form-still-admitted"),
+            pytest.param(SECOND_VAR_FORM, id="shorter-form-second-name-still-admitted"),
+        ],
+    )
+    def test_admitted_forms_are_green(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf({"j": _job(runs_on)}, on=["pull_request", "push"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 0, out
+        assert "lab-runner-form-lint: GREEN (moved jobs 1," in out
+
+    def test_literal_form_in_a_with_input_takes_an_empty_fallback(self) -> None:
+        value = LIT_FORM.replace("'ubuntu-latest'", "''")
+        assert lint._valid_pr_form(value, allow_empty_fallback=True) == (True, "")
+        assert not lint._valid_pr_form(value, allow_empty_fallback=False)[0]
+
+    @pytest.mark.parametrize(
+        ("value", "want"),
+        [
+            pytest.param(LIT_FORM.replace("&& 'ci-vm' ||", "&& 'a8-lab' ||"), "is not the label emitted", id="emits-another-label"),
+            pytest.param(LIT_FORM.replace("== 'ci-vm' &&", "== 'a8-lab' &&"), "is not the label emitted", id="compares-another-label"),
+            pytest.param(LIT_FORM.replace("'ci-vm'", "'a8-lab'"), "outside ['ci-vm']", id="label-outside-the-set"),
+            pytest.param(LIT_FORM.replace("== 'ci-vm' &&", "== 'CI-VM' &&"), "is not the label emitted", id="compares-capitals-emits-lower"),
+            pytest.param(LIT_FORM.replace("&& 'ci-vm' ||", "&& 'CI-VM' ||"), "is not the label emitted", id="compares-lower-emits-capitals"),
+            pytest.param(LIT_FORM.replace("'ci-vm'", "'CI-VM'"), "outside ['ci-vm']", id="label-in-capitals"),
+            pytest.param(LIT_FORM.replace("'ci-vm'", "'ubuntu-latest'"), "outside ['ci-vm']", id="hosted-label-as-the-lab-label"),
+            pytest.param(LIT_FORM.replace("'ci-vm'", "''"), "outside ['ci-vm']", id="empty-label"),
+            pytest.param(LIT_FORM.replace("ubuntu-latest", "self-hosted"), "unknown fallback label", id="unknown-fallback"),
+            pytest.param(LIT_FORM.replace("'ubuntu-latest'", "'ci-vm'"), "unknown fallback label", id="lab-label-as-the-fallback"),
+        ],
+    )
+    def test_label_faults_are_named(self, value: str, want: str) -> None:
+        ok, detail = lint._valid_pr_form(value, allow_empty_fallback=False)
+        assert not ok
+        assert want in detail, detail
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(LIT_FORM.replace("&& 'ci-vm' ||", "&& vars.A8_LAB_RUNNER ||"), id="emits-the-variable"),
+            pytest.param(LIT_FORM.replace("vars.A8_LAB_RUNNER == 'ci-vm'", "vars.A8_LAB_RUNNER"), id="variable-not-compared"),
+            pytest.param(LIT_FORM.replace("vars.A8_LAB_RUNNER == 'ci-vm'", "vars.A8_LAB_RUNNER != 'ci-vm'"), id="variable-not-equal"),
+            pytest.param(LIT_FORM.replace("vars.A8_LAB_RUNNER == 'ci-vm'", "'ci-vm' == vars.A8_LAB_RUNNER"), id="comparison-reversed"),
+            pytest.param(LIT_FORM.replace("vars.A8_LAB_RUNNER == 'ci-vm'", "contains(vars.A8_LAB_RUNNER, 'ci-vm')"), id="contains"),
+            pytest.param(LIT_FORM.replace(" && " + ATTEMPT, ""), id="no-first-attempt-term"),
+            pytest.param(LIT_FORM.replace(" && " + SAME_REPO, ""), id="no-same-repository-term"),
+            pytest.param(LIT_FORM.replace(" && " + EVENT, ""), id="no-event-term"),
+            pytest.param(LIT_FORM.replace(ATTEMPT + " && " + EVENT, EVENT + " && " + ATTEMPT), id="event-before-attempt"),
+            pytest.param(LIT_FORM.replace(EVENT + " && " + SAME_REPO, SAME_REPO + " && " + EVENT), id="same-repository-before-event"),
+            pytest.param(
+                "${{ " + LIT_TERMS + " && vars.A8_LAB_RUNNER == 'ci-vm' && 'ci-vm' || 'ubuntu-latest' }}",
+                id="variable-term-last",
+            ),
+            pytest.param(LIT_FORM.replace("run_attempt == 1", "run_attempt == 2"), id="second-attempt"),
+            pytest.param(LIT_FORM.replace("run_attempt == 1", "run_attempt != 1"), id="not-first-attempt"),
+            pytest.param(LIT_FORM.replace("run_attempt == 1", "run_attempt >= 1"), id="any-attempt"),
+            pytest.param(LIT_FORM.replace("run_attempt == 1", "run_attempt == 10"), id="attempt-ten"),
+            pytest.param(LIT_FORM.replace("run_attempt == 1", "run_attempt == '1'"), id="quoted-attempt"),
+            pytest.param(LIT_FORM.replace("full_name == github", "full_name != github"), id="not-same-repository"),
+            pytest.param(LIT_FORM.replace("head.repo", "base.repo"), id="base-repository"),
+            pytest.param(LIT_FORM.replace("== github.repository", "== github.repository_owner"), id="owner-only"),
+            pytest.param(LIT_FORM.replace("== github.repository", "== 'owner/repo'"), id="literal-repository"),
+            pytest.param(LIT_FORM.replace("'pull_request'", "'pull_request_target'"), id="pull-request-target"),
+            pytest.param(LIT_FORM.replace("'pull_request'", "'push'"), id="push-event"),
+            pytest.param(LIT_FORM.replace("'pull_request'", "'merge_group'"), id="merge-group-event"),
+            pytest.param(LIT_FORM.replace("'pull_request'", "'workflow_dispatch'"), id="dispatch-event"),
+            pytest.param(
+                LIT_FORM.replace(EVENT + " && " + SAME_REPO, "(" + EVENT + " && " + SAME_REPO + " || github.event_name == 'push')"),
+                id="a-second-event-clause",
+            ),
+            pytest.param(LIT_FORM.replace(EVENT + " && " + SAME_REPO, "(" + EVENT + " && " + SAME_REPO + ")"), id="clause-in-brackets"),
+            pytest.param(LIT_FORM.replace(" && 'ci-vm' ||", " || 'ci-vm' ||"), id="or-before-the-label"),
+            pytest.param(LIT_FORM.replace(ATTEMPT + " && ", ATTEMPT + " || "), id="or-after-the-attempt-term"),
+            pytest.param(LIT_FORM.replace(" || 'ubuntu-latest'", " || 'ubuntu-latest' || 'ci-vm'"), id="a-second-fallback"),
+            pytest.param(LIT_FORM.replace(" || 'ubuntu-latest'", ""), id="no-fallback"),
+            pytest.param(LIT_FORM.replace("== 'ci-vm' && ", "== 'ci-vm' && true && "), id="an-extra-term"),
+            pytest.param(LIT_FORM.replace(" && github.run", "  && github.run"), id="double-space"),
+            pytest.param(LIT_FORM.replace("'ci-vm'", '"ci-vm"'), id="double-quoted-label"),
+            pytest.param(LIT_FORM_1A.replace("_1A", "_1B"), id="third-name"),
+            pytest.param(LIT_FORM.replace("vars.A8_LAB_RUNNER ", "vars.a8_lab_runner "), id="lower-case-name"),
+            pytest.param(LIT_FORM + " && true", id="text-after-the-closing-braces"),
+            pytest.param(LIT_FORM + LIT_FORM, id="a-second-expression-joined-after"),
+            pytest.param("x" + LIT_FORM, id="text-before-the-opening-braces"),
+            pytest.param("${{ true }}" + LIT_FORM, id="a-second-expression-joined-before"),
+            pytest.param(PR_FORM + " ", id="short-form-trailing-space"),
+            pytest.param(" " + PR_FORM, id="short-form-leading-space"),
+            pytest.param(
+                "${{ github.event_name == 'pull_request' && " + SAME_REPO + " && " + ATTEMPT
+                + " && vars.A8_LAB_RUNNER || 'ubuntu-latest' }}",
+                id="the-withdrawn-longer-plain-form",
+            ),
+            pytest.param(
+                "${{ vars.A8_LAB_RUNNER == 'ci-vm' && " + LIT_TERMS + " && contains(fromJSON('[\"a8-lab\"]'), "
+                "vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || 'ubuntu-latest' }}",
+                id="terms-on-the-allow-list-form",
+            ),
+        ],
+    )
+    def test_any_other_shape_is_red(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf({"j": _job(runs_on)}, on=["pull_request"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 1, out
+        assert "RED R1" in out
+
+    def test_keyed_job_on_the_literal_form_is_still_moved_and_reads_r5(self, tmp_path: Path) -> None:
+        """A keyed job on the literal form is counted as moved and keyed, and R5 refuses it.
+        R3 does not fire: the job is on an admitted pull-request-only form."""
+        job = _job(LIT_FORM)
+        job["permissions"] = {"id-token": "write", "contents": "read"}
+        body = _wf({"j": job}, on=["pull_request", "push"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 1, out
+        assert "RED R5 OWNED-KEYED gates.yml:j: a job not provably on a GitHub-hosted runner holds oidc" in out
+        assert "RED (0 R1, 0 R3, 0 R4, 1 R5; moved jobs 1, keyed moved jobs 1, owned jobs 1," in out
+
+    def test_refusal_names_the_literal_form_as_preferred(self) -> None:
+        ok, detail = lint._valid_pr_form("ubuntu-latest-" + "x", allow_empty_fallback=False)
+        assert not ok
+        assert "&& '<lab label>' || '<hosted label>' }} (preferred)" in detail
+
+    @pytest.mark.parametrize("name", ["PR_FORM_TEXT", "LITERAL_FORM_TEXT", "ALLOW_FORM_TEXT"])
+    def test_each_printed_form_filled_in_is_admitted(self, name: str) -> None:
+        """A form copied from a refusal and filled in must pass the matcher it came from."""
+        text = getattr(lint, name)
+        assert text.startswith("${{ ") and text.endswith(" }}"), text
+        filled = (
+            text.replace("<hosted label>", "ubuntu-latest")
+            .replace("<labels>", '["a8-lab"]')
+            .replace("<lab label>", "ci-vm")
+        )
+        assert lint._valid_pr_form(filled, allow_empty_fallback=False) == (True, "ubuntu-latest")
+
+    @pytest.mark.parametrize(
+        ("runs_on", "extra"),
+        [
+            pytest.param(LIT_FORM.replace("vars.A8_LAB_RUNNER == 'ci-vm' && ", ""), {}, id="literal-form-without-its-variable-term"),
+            pytest.param("${{ github.event_name == 'pull_request' && 'ci-vm' || 'ubuntu-latest' }}", {}, id="event-only-expression"),
+            pytest.param("ci-vm", {}, id="bare-label"),
+            pytest.param("CI-VM", {}, id="bare-label-in-capitals"),
+            pytest.param(["self-hosted", "ci-vm"], {}, id="label-in-a-list"),
+            pytest.param(
+                "${{ vars.OTHER_RUNNER == 'ci-vm' && " + LIT_TERMS + " && 'ci-vm' || 'ubuntu-latest' }}",
+                {},
+                id="another-variable-name",
+            ),
+            pytest.param("ubuntu-latest", {"with": {"runner": "ci-vm"}}, id="label-in-a-with-input"),
+        ],
+    )
+    def test_a_lab_label_with_no_admitted_variable_warns_and_stays_green(
+        self, tmp_path: Path, runs_on: object, extra: dict
+    ) -> None:
+        """The limit of R1, made visible: R1 finds a route by the variable's name, so
+        these are not RED. Each prints one WARN R1 LAB-LABEL line and the exit code is 0."""
+        body = _wf({"j": _job(runs_on, **extra)}, on=["pull_request"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 0, out
+        assert out.count("WARN R1 LAB-LABEL gates.yml:j") == 1, out
+        assert "names lab label 'ci-vm' and no admitted variable" in out
+        assert "0 lab-runner job(s)" in out
+        assert "warnings 1," in out or "warnings 2," in out
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(LIT_FORM, id="admitted-literal-form"),
+            pytest.param(PR_FORM, id="short-form"),
+            pytest.param("ubuntu-latest", id="hosted"),
+            pytest.param("ci-vm-2", id="longer-label"),
+            pytest.param("my-ci-vm", id="label-as-a-suffix"),
+            pytest.param("ci_vm", id="other-spelling"),
+        ],
+    )
+    def test_no_lab_label_warning_elsewhere(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf({"j": _job(runs_on)}, on=["pull_request"], permissions={"contents": "read"})
+        _, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert "LAB-LABEL" not in out, out
+
+    def test_a_refused_literal_form_is_red_and_not_also_warned(self, tmp_path: Path) -> None:
+        runs_on = LIT_FORM.replace("run_attempt == 1", "run_attempt == 2")
+        body = _wf({"j": _job(runs_on)}, on=["pull_request"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 1 and "RED R1 FORM" in out and "LAB-LABEL" not in out, out

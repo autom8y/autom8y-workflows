@@ -37,12 +37,46 @@ jobs:
             exact PR-only GitHub Actions expressions:
                 github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<fallback>'
                 github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || '<fallback>'
+                vars.A8_LAB_RUNNER == '<lab label>' && github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && '<lab label>' || '<fallback>'
+                vars.A8_LAB_RUNNER_1A == '<lab label>' && github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && '<lab label>' || '<fallback>'
                 github.event_name == 'pull_request' && contains(fromJSON('<labels>'), vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || '<fallback>'
             each wrapped in standard GitHub Actions expression braces with single spaces
             as shown, where <fallback> is a known GitHub-hosted Linux label (or '' for a
             reusable workflow `with:` input that falls back to a hosted label when empty).
             A8_LAB_RUNNER_1A is the one second variable name, admitted in the plain
             PR-only form alone; any other name that contains A8_LAB_RUNNER reads RED.
+            The two literal-label forms are the preferred ones. The variable is only
+            compared with a literal label and the same literal is what the expression
+            emits, so the variable turns the route on or off and can never name
+            another label. <lab label> is one label in LAB_ROUTE_LABELS (ci-vm), the
+            same text in both places. The first-attempt term sends every re-run to
+            the fallback, and the same-repository term, inside the one pull_request
+            clause, sends a fork's pull request there. The terms come in that order.
+            A missing term, another order, another attempt number or comparison, a
+            second event clause, pull_request_target, two different labels, or a
+            label outside the set reads RED.
+            The other two forms are the weaker ones and are kept only for a
+            transition: they carry no same-repository or first-attempt term, and in
+            the shorter plain form the variable's value is itself the runner label. A
+            follow-up change removes the shorter plain form once its callers have moved.
+            A limit of R1: it finds a route by the variable's name. A runs-on that
+            emits a lab label and names no admitted variable (a bare label, or the
+            literal-label form with its variable term removed) is not an R1 RED. It
+            prints WARN R1 LAB-LABEL (below), and R5 refuses it when it holds a
+            credential.
+            What those terms are not. Neither this lint nor the same-repository term
+            is the boundary that keeps untrusted code off a self-hosted runner: on
+            pull_request the workflow file is read from the pull request itself, so a
+            pull request can change runs-on. The term only keeps a fork's code from
+            riding an unchanged workflow. The boundary is the runner's own settings:
+            which repositories and workflows may use its group, the group's "allow
+            public repositories" setting (it matters most on a public repository), and
+            approval for workflows from all outside contributors (the default asks
+            only first-time contributors). A branch pushed to this repository by an automated
+            dependency updater counts as same-repository. The first-attempt term is
+            hygiene, not security: every re-run of such a job runs on the hosted
+            label, which is billed and may be a different image; the way back to the
+            other runner is a new run, not a re-run.
             In the allow-list form, <labels> is a compact JSON array literal
             (no spaces, no escapes) of one or more distinct strings, each in
             LAB_RUNNER_ALLOW (a8-lab, a8-pr), so the variable reaches the lab only when
@@ -131,6 +165,16 @@ jobs:
                               workflow level (default-token; not read for a
                               workflow_call-only workflow, whose callers' grant governs);
               R5 OWNED-PRT    an OWNED job in a pull_request_target workflow.
+              R1 LAB-LABEL    a job whose runs-on or with: value names a label in
+                              LAB_ROUTE_LABELS and no admitted variable, so R1's form
+                              check never read it. Read as text: a comment is not a
+                              value, but the label inside any expression counts.
+                              It is a drift aid, not a control. It does not read a
+                              label that reaches runs-on through a matrix value or
+                              through a reusable workflow's input default, and a
+                              label built at run time (format(), join()) evades it.
+                              It reads every job-level with: value, so an input
+                              that is not a runner input can warn too.
             Not read here: a remote callee's own jobs, and a runner registered with a
             hosted label name (a server-side invariant: no owned runner carries one).
 
@@ -173,11 +217,31 @@ jobs:
               + re.escape(_OPEN)
               + r" github\.event_name == 'pull_request' && vars\.A8_LAB_RUNNER(?:_1A)? \|\| '([^'\s]*)' \}\}\Z"
           )
+          # The literal-label form: the variable is compared with a literal and the same
+          # literal is emitted, so the variable can never name another label. The set of
+          # labels lives here, not in any variable.
+          LAB_ROUTE_LABELS = frozenset({"ci-vm"})
+          LITERAL_FORM_RE = re.compile(
+              r"\A"
+              + re.escape(_OPEN)
+              + r" vars\.A8_LAB_RUNNER(?:_1A)? == '([^'\s]*)'"
+              + r" && github\.run_attempt == 1"
+              + r" && github\.event_name == 'pull_request'"
+              + r" && github\.event\.pull_request\.head\.repo\.full_name == github\.repository"
+              + r" && '([^'\s]*)' \|\| '([^'\s]*)' \}\}\Z"
+          )
           RETIRED_FORM_RE = re.compile(
               r"\A" + re.escape(_OPEN) + r" vars\.A8_LAB_RUNNER \|\| '([^'\s]*)' \}\}\Z"
           )
           PR_FORM_TEXT = (
-              f"{_OPEN} github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<hosted label>' }}"
+              _OPEN + " github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<hosted label>' }}"
+          )
+          LITERAL_FORM_TEXT = (
+              _OPEN
+              + " vars.A8_LAB_RUNNER == '<lab label>' && github.run_attempt == 1"
+              + " && github.event_name == 'pull_request'"
+              + " && github.event.pull_request.head.repo.full_name == github.repository"
+              + " && '<lab label>' || '<hosted label>' }}"
           )
           # The allow-list form (autom8y-data#772): the variable reaches the lab only when it
           # names a label in this fixed set. The set lives here, not in any variable.
@@ -389,11 +453,26 @@ jobs:
               return None
 
 
+          def _literal_form_fault(compared: str, emitted: str) -> str | None:
+              if compared != emitted:
+                  return f"the label compared {compared!r} is not the label emitted {emitted!r}"
+              if compared not in LAB_ROUTE_LABELS:
+                  return f"label {compared!r} outside {sorted(LAB_ROUTE_LABELS)}"
+              return None
+
+
           def _valid_pr_form(value: object, *, allow_empty_fallback: bool) -> tuple[bool, str]:
               if not isinstance(value, str):
                   return False, "not a string"
+              fallback = None
+              literal = LITERAL_FORM_RE.match(value)
               match = PR_FORM_RE.match(value)
-              if match:
+              if literal:
+                  fault = _literal_form_fault(literal.group(1), literal.group(2))
+                  if fault:
+                      return False, fault
+                  fallback = literal.group(3)
+              elif match:
                   fallback = match.group(1)
               else:
                   allow = ALLOW_FORM_RE.match(value)
@@ -407,7 +486,7 @@ jobs:
                   return False, f"unknown fallback label {fallback!r}"
               if RETIRED_FORM_RE.match(value):
                   return False, "retired plain form sends non-PR events to the lab"
-              return False, f"must be {PR_FORM_TEXT} or {ALLOW_FORM_TEXT}"
+              return False, f"must be {LITERAL_FORM_TEXT} (preferred), {PR_FORM_TEXT} or {ALLOW_FORM_TEXT}"
 
 
           def _scan_mapping_for_deploy_role(mapping: object, hits: set[str]) -> None:
@@ -545,7 +624,7 @@ jobs:
                               if is_keyed and non_pr:
                                   r3_red.append(
                                       f"R3 KEYED-NONPR {where}: holds id-token: write and runs on "
-                                      f"{', '.join(non_pr)}; a keyed moved job keeps {PR_FORM_TEXT}"
+                                      f"{', '.join(non_pr)}; a keyed moved job keeps {LITERAL_FORM_TEXT}"
                                   )
 
               return r1_red, r3_red, r4_red, moved, keyed_moved
@@ -902,6 +981,36 @@ jobs:
               return red, lines
 
 
+          _LAB_LABEL_RE = re.compile(
+              r"(?<![A-Za-z0-9_-])(?:" + "|".join(re.escape(x) for x in sorted(LAB_ROUTE_LABELS)) + r")(?![A-Za-z0-9_-])",
+              re.IGNORECASE,
+          )
+
+
+          def lint_lab_label(workflows: dict[str, dict]) -> list[str]:
+              """WARN lines for a runs-on or with: value that names a lab label and no admitted variable.
+
+              A value that names the variable is R1's to judge and is skipped here.
+              """
+              warn: list[str] = []
+              for wf, doc in sorted(workflows.items()):
+                  for job_id, job in sorted(jobs_of(doc, wf).items()):
+                      values: list[tuple[str, object]] = [("runs-on", job.get("runs-on"))]
+                      with_map = job.get("with") if isinstance(job.get("with"), dict) else {}
+                      values += [(f"with.{key}", val) for key, val in sorted(with_map.items(), key=lambda kv: str(kv[0]))]
+                      for loc, val in values:
+                          if val is None or _names_var(val):
+                              continue
+                          found = _LAB_LABEL_RE.search(json.dumps(val, default=str))
+                          if found:
+                              where = f"{wf}:{job_id}" + (f" {loc}" if loc != "runs-on" else "")
+                              warn.append(
+                                  f"R1 LAB-LABEL {where}: names lab label {found.group(0).lower()!r} "
+                                  f"and no admitted variable; R1 did not read its form"
+                              )
+              return warn
+
+
           def lint_owned(
               workflows: dict[str, dict], admitted: dict[tuple[str, str], dict] | None = None
           ) -> tuple[list[str], list[str], int]:
@@ -939,6 +1048,7 @@ jobs:
                   r1, r3, r4, moved, keyed = lint_workflows(workflows)
                   admitted = load_admitted(root)
                   r5, warns, owned = lint_owned(workflows, admitted)
+                  warns = lint_lab_label(workflows) + warns
                   stale, admitted_lines = lint_admitted(workflows, admitted)
                   r5 += stale
               except HarnessError as exc:
