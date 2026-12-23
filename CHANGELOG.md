@@ -44,14 +44,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   YAML does not read as text exits 2. Control characters in file text are escaped in output.
 
 ### Changed
-- **Lab-runner lint R1 admits a longer plain form.** `scripts/lab_runner_form_lint.py`
+- **Lab-runner lint R1 admits a literal-label form.** `scripts/lab_runner_form_lint.py`
   (and its copy in `security-lab-runner-lint.yml`) now also accepts, on either admitted
   variable name,
-  `github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && vars.A8_LAB_RUNNER || '<hosted label>'`.
-  With it a fork's pull request and a re-run both take the hosted label. The two new terms
-  come together, in that order, right after the event term; one without the other, another
-  order, another attempt number or comparison, and either term on the allow-list form still
-  read `RED R1`. The shorter plain form stays admitted for now. R3, R4 and R5 are unchanged.
+  `vars.A8_LAB_RUNNER == '<lab label>' && github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && '<lab label>' || '<hosted label>'`.
+  The variable is only compared with a literal label and the same literal is emitted, so it
+  turns the route on or off and cannot name another label. `<lab label>` is one label from a
+  fixed set in the script. A re-run and a fork's pull request both take the hosted label.
+  A missing term, another order, another attempt number or comparison, a second event
+  clause, two different labels, or a label outside the set reads `RED R1`. The shorter
+  plain form stays admitted for now. A refusal now prints forms that pass the matcher when
+  filled in. R3, R4 and R5 are unchanged.
 - **Lab-runner lint R1 admits one second variable name.** `scripts/lab_runner_form_lint.py`
   (and its copy in `security-lab-runner-lint.yml`) now also accepts
   `github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || '<hosted label>'`.

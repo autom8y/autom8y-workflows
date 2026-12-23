@@ -37,20 +37,25 @@ jobs:
             exact PR-only GitHub Actions expressions:
                 github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<fallback>'
                 github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || '<fallback>'
-                github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && vars.A8_LAB_RUNNER || '<fallback>'
-                github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && vars.A8_LAB_RUNNER_1A || '<fallback>'
+                vars.A8_LAB_RUNNER == '<lab label>' && github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && '<lab label>' || '<fallback>'
+                vars.A8_LAB_RUNNER_1A == '<lab label>' && github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && '<lab label>' || '<fallback>'
                 github.event_name == 'pull_request' && contains(fromJSON('<labels>'), vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || '<fallback>'
             each wrapped in standard GitHub Actions expression braces with single spaces
             as shown, where <fallback> is a known GitHub-hosted Linux label (or '' for a
             reusable workflow `with:` input that falls back to a hosted label when empty).
             A8_LAB_RUNNER_1A is the one second variable name, admitted in the plain
             PR-only form alone; any other name that contains A8_LAB_RUNNER reads RED.
-            The two longer forms add a same-repository term and a first-attempt term,
-            so a fork's pull request and a re-run both take the fallback. The two terms
-            come together, in that order, right after the event term, and only in the
-            plain form: one without the other, the other order, another attempt number
-            or another comparison reads RED.
-            What the two terms are not. Neither this lint nor the same-repository term
+            The two literal-label forms are the preferred ones. The variable is only
+            compared with a literal label and the same literal is what the expression
+            emits, so the variable turns the route on or off and can never name
+            another label. <lab label> is one label in LAB_ROUTE_LABELS (ci-vm), the
+            same text in both places. The first-attempt term sends every re-run to
+            the fallback, and the same-repository term, inside the one pull_request
+            clause, sends a fork's pull request there. The terms come in that order.
+            A missing term, another order, another attempt number or comparison, a
+            second event clause, pull_request_target, two different labels, or a
+            label outside the set reads RED.
+            What those terms are not. Neither this lint nor the same-repository term
             is the boundary that keeps untrusted code off a self-hosted runner: on
             pull_request the workflow file is read from the pull request itself, so a
             pull request can change runs-on. The term only keeps a fork's code from
@@ -191,10 +196,20 @@ jobs:
           PR_FORM_RE = re.compile(
               r"\A"
               + re.escape(_OPEN)
-              + r" github\.event_name == 'pull_request'"
-              + r"(?: && github\.event\.pull_request\.head\.repo\.full_name == github\.repository"
-              + r" && github\.run_attempt == 1)?"
-              + r" && vars\.A8_LAB_RUNNER(?:_1A)? \|\| '([^'\s]*)' \}\}\Z"
+              + r" github\.event_name == 'pull_request' && vars\.A8_LAB_RUNNER(?:_1A)? \|\| '([^'\s]*)' \}\}\Z"
+          )
+          # The literal-label form: the variable is compared with a literal and the same
+          # literal is emitted, so the variable can never name another label. The set of
+          # labels lives here, not in any variable.
+          LAB_ROUTE_LABELS = frozenset({"ci-vm"})
+          LITERAL_FORM_RE = re.compile(
+              r"\A"
+              + re.escape(_OPEN)
+              + r" vars\.A8_LAB_RUNNER(?:_1A)? == '([^'\s]*)'"
+              + r" && github\.run_attempt == 1"
+              + r" && github\.event_name == 'pull_request'"
+              + r" && github\.event\.pull_request\.head\.repo\.full_name == github\.repository"
+              + r" && '([^'\s]*)' \|\| '([^'\s]*)' \}\}\Z"
           )
           RETIRED_FORM_RE = re.compile(
               r"\A" + re.escape(_OPEN) + r" vars\.A8_LAB_RUNNER \|\| '([^'\s]*)' \}\}\Z"
@@ -202,11 +217,12 @@ jobs:
           PR_FORM_TEXT = (
               _OPEN + " github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<hosted label>' }}"
           )
-          LONG_FORM_TEXT = (
+          LITERAL_FORM_TEXT = (
               _OPEN
-              + " github.event_name == 'pull_request'"
+              + " vars.A8_LAB_RUNNER == '<lab label>' && github.run_attempt == 1"
+              + " && github.event_name == 'pull_request'"
               + " && github.event.pull_request.head.repo.full_name == github.repository"
-              + " && github.run_attempt == 1 && vars.A8_LAB_RUNNER || '<hosted label>' }}"
+              + " && '<lab label>' || '<hosted label>' }}"
           )
           # The allow-list form (autom8y-data#772): the variable reaches the lab only when it
           # names a label in this fixed set. The set lives here, not in any variable.
@@ -418,11 +434,26 @@ jobs:
               return None
 
 
+          def _literal_form_fault(compared: str, emitted: str) -> str | None:
+              if compared != emitted:
+                  return f"the label compared {compared!r} is not the label emitted {emitted!r}"
+              if compared not in LAB_ROUTE_LABELS:
+                  return f"label {compared!r} outside {sorted(LAB_ROUTE_LABELS)}"
+              return None
+
+
           def _valid_pr_form(value: object, *, allow_empty_fallback: bool) -> tuple[bool, str]:
               if not isinstance(value, str):
                   return False, "not a string"
+              fallback = None
+              literal = LITERAL_FORM_RE.match(value)
               match = PR_FORM_RE.match(value)
-              if match:
+              if literal:
+                  fault = _literal_form_fault(literal.group(1), literal.group(2))
+                  if fault:
+                      return False, fault
+                  fallback = literal.group(3)
+              elif match:
                   fallback = match.group(1)
               else:
                   allow = ALLOW_FORM_RE.match(value)
@@ -436,7 +467,7 @@ jobs:
                   return False, f"unknown fallback label {fallback!r}"
               if RETIRED_FORM_RE.match(value):
                   return False, "retired plain form sends non-PR events to the lab"
-              return False, f"must be {LONG_FORM_TEXT} (preferred), {PR_FORM_TEXT} or {ALLOW_FORM_TEXT}"
+              return False, f"must be {LITERAL_FORM_TEXT} (preferred), {PR_FORM_TEXT} or {ALLOW_FORM_TEXT}"
 
 
           def _scan_mapping_for_deploy_role(mapping: object, hits: set[str]) -> None:
@@ -574,7 +605,7 @@ jobs:
                               if is_keyed and non_pr:
                                   r3_red.append(
                                       f"R3 KEYED-NONPR {where}: holds id-token: write and runs on "
-                                      f"{', '.join(non_pr)}; a keyed moved job keeps {LONG_FORM_TEXT}"
+                                      f"{', '.join(non_pr)}; a keyed moved job keeps {LITERAL_FORM_TEXT}"
                                   )
 
               return r1_red, r3_red, r4_red, moved, keyed_moved
