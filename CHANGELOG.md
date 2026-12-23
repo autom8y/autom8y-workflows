@@ -54,7 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A missing term, another order, another attempt number or comparison, a second event
   clause, two different labels, or a label outside the set reads `RED R1`. The shorter
   plain form stays admitted for now. A refusal now prints forms that pass the matcher when
-  filled in. R3, R4 and R5 are unchanged.
+  filled in. R3, R4 and R5 are unchanged. New `WARN R1 LAB-LABEL` (exit code unchanged): a
+  job whose `runs-on` or `with:` value names a label from that set and no admitted variable,
+  which R1's form check never reads.
 - **Lab-runner lint R1 admits one second variable name.** `scripts/lab_runner_form_lint.py`
   (and its copy in `security-lab-runner-lint.yml`) now also accepts
   `github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || '<hosted label>'`.

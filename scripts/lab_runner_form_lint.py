@@ -29,6 +29,15 @@ R1 (PR-only form and no indirect routing):
   A missing term, another order, another attempt number or comparison, a
   second event clause, pull_request_target, two different labels, or a
   label outside the set reads RED.
+  The other two forms are the weaker ones and are kept only for a
+  transition: they carry no same-repository or first-attempt term, and in
+  the shorter plain form the variable's value is itself the runner label. A
+  follow-up change removes the shorter plain form once its callers have moved.
+  A limit of R1: it finds a route by the variable's name. A runs-on that
+  emits a lab label and names no admitted variable (a bare label, or the
+  literal-label form with its variable term removed) is not an R1 RED. It
+  prints WARN R1 LAB-LABEL (below), and R5 refuses it when it holds a
+  credential.
   What those terms are not. Neither this lint nor the same-repository term
   is the boundary that keeps untrusted code off a self-hosted runner: on
   pull_request the workflow file is read from the pull request itself, so a
@@ -130,6 +139,10 @@ R5 (No credential on a runner that is not provably GitHub-hosted):
                     workflow level (default-token; not read for a
                     workflow_call-only workflow, whose callers' grant governs);
     R5 OWNED-PRT    an OWNED job in a pull_request_target workflow.
+    R1 LAB-LABEL    a job whose runs-on or with: value names a label in
+                    LAB_ROUTE_LABELS and no admitted variable, so R1's form
+                    check never read it. Read as text: a comment is not a
+                    value, but the label inside any expression counts.
   Not read here: a remote callee's own jobs, and a runner registered with a
   hosted label name (a server-side invariant: no owned runner carries one).
 
@@ -936,6 +949,36 @@ def lint_admitted(
     return red, lines
 
 
+_LAB_LABEL_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:" + "|".join(re.escape(x) for x in sorted(LAB_ROUTE_LABELS)) + r")(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+
+def lint_lab_label(workflows: dict[str, dict]) -> list[str]:
+    """WARN lines for a runs-on or with: value that names a lab label and no admitted variable.
+
+    A value that names the variable is R1's to judge and is skipped here.
+    """
+    warn: list[str] = []
+    for wf, doc in sorted(workflows.items()):
+        for job_id, job in sorted(jobs_of(doc, wf).items()):
+            values: list[tuple[str, object]] = [("runs-on", job.get("runs-on"))]
+            with_map = job.get("with") if isinstance(job.get("with"), dict) else {}
+            values += [(f"with.{key}", val) for key, val in sorted(with_map.items(), key=lambda kv: str(kv[0]))]
+            for loc, val in values:
+                if val is None or _names_var(val):
+                    continue
+                found = _LAB_LABEL_RE.search(json.dumps(val, default=str))
+                if found:
+                    where = f"{wf}:{job_id}" + (f" {loc}" if loc != "runs-on" else "")
+                    warn.append(
+                        f"R1 LAB-LABEL {where}: names lab label {found.group(0).lower()!r} "
+                        f"and no admitted variable; R1 did not read its form"
+                    )
+    return warn
+
+
 def lint_owned(
     workflows: dict[str, dict], admitted: dict[tuple[str, str], dict] | None = None
 ) -> tuple[list[str], list[str], int]:
@@ -973,6 +1016,7 @@ def run(root: Path, report: bool = False, out=sys.stdout) -> int:
         r1, r3, r4, moved, keyed = lint_workflows(workflows)
         admitted = load_admitted(root)
         r5, warns, owned = lint_owned(workflows, admitted)
+        warns = lint_lab_label(workflows) + warns
         stale, admitted_lines = lint_admitted(workflows, admitted)
         r5 += stale
     except HarnessError as exc:

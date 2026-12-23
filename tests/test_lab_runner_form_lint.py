@@ -1350,6 +1350,8 @@ class TestR1LiteralLabelForm:
             pytest.param(LIT_FORM.replace("&& 'ci-vm' ||", "&& 'a8-lab' ||"), "is not the label emitted", id="emits-another-label"),
             pytest.param(LIT_FORM.replace("== 'ci-vm' &&", "== 'a8-lab' &&"), "is not the label emitted", id="compares-another-label"),
             pytest.param(LIT_FORM.replace("'ci-vm'", "'a8-lab'"), "outside ['ci-vm']", id="label-outside-the-set"),
+            pytest.param(LIT_FORM.replace("== 'ci-vm' &&", "== 'CI-VM' &&"), "is not the label emitted", id="compares-capitals-emits-lower"),
+            pytest.param(LIT_FORM.replace("&& 'ci-vm' ||", "&& 'CI-VM' ||"), "is not the label emitted", id="compares-lower-emits-capitals"),
             pytest.param(LIT_FORM.replace("'ci-vm'", "'CI-VM'"), "outside ['ci-vm']", id="label-in-capitals"),
             pytest.param(LIT_FORM.replace("'ci-vm'", "'ubuntu-latest'"), "outside ['ci-vm']", id="hosted-label-as-the-lab-label"),
             pytest.param(LIT_FORM.replace("'ci-vm'", "''"), "outside ['ci-vm']", id="empty-label"),
@@ -1458,13 +1460,53 @@ class TestR1LiteralLabelForm:
         )
         assert lint._valid_pr_form(filled, allow_empty_fallback=False) == (True, "ubuntu-latest")
 
-    def test_a_route_that_names_no_admitted_variable_is_outside_r1(self, tmp_path: Path) -> None:
-        """A limit, pinned so it is not mistaken for coverage: R1 finds a route by the
-        variable's name. The same expression without the variable term emits the lab
-        label on every pull request, and R1 says nothing; the job is only counted as
-        not provably hosted, which R5 refuses when it holds a credential."""
-        runs_on = LIT_FORM.replace("vars.A8_LAB_RUNNER == 'ci-vm' && ", "")
-        body = _wf({"j": _job(runs_on)}, on=["pull_request"], permissions={"contents": "read"})
+    @pytest.mark.parametrize(
+        ("runs_on", "extra"),
+        [
+            pytest.param(LIT_FORM.replace("vars.A8_LAB_RUNNER == 'ci-vm' && ", ""), {}, id="literal-form-without-its-variable-term"),
+            pytest.param("${{ github.event_name == 'pull_request' && 'ci-vm' || 'ubuntu-latest' }}", {}, id="event-only-expression"),
+            pytest.param("ci-vm", {}, id="bare-label"),
+            pytest.param("CI-VM", {}, id="bare-label-in-capitals"),
+            pytest.param(["self-hosted", "ci-vm"], {}, id="label-in-a-list"),
+            pytest.param(
+                "${{ vars.OTHER_RUNNER == 'ci-vm' && " + LIT_TERMS + " && 'ci-vm' || 'ubuntu-latest' }}",
+                {},
+                id="another-variable-name",
+            ),
+            pytest.param("ubuntu-latest", {"with": {"runner": "ci-vm"}}, id="label-in-a-with-input"),
+        ],
+    )
+    def test_a_lab_label_with_no_admitted_variable_warns_and_stays_green(
+        self, tmp_path: Path, runs_on: object, extra: dict
+    ) -> None:
+        """The limit of R1, made visible: R1 finds a route by the variable's name, so
+        these are not RED. Each prints one WARN R1 LAB-LABEL line and the exit code is 0."""
+        body = _wf({"j": _job(runs_on, **extra)}, on=["pull_request"], permissions={"contents": "read"})
         rc, out = _run_lint(tmp_path, {"gates.yml": body})
         assert rc == 0, out
-        assert "0 lab-runner job(s)" in out and "1 job(s) not provably hosted" in out
+        assert out.count("WARN R1 LAB-LABEL gates.yml:j") == 1, out
+        assert "names lab label 'ci-vm' and no admitted variable" in out
+        assert "0 lab-runner job(s)" in out
+        assert "warnings 1," in out or "warnings 2," in out
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(LIT_FORM, id="admitted-literal-form"),
+            pytest.param(PR_FORM, id="short-form"),
+            pytest.param("ubuntu-latest", id="hosted"),
+            pytest.param("ci-vm-2", id="longer-label"),
+            pytest.param("my-ci-vm", id="label-as-a-suffix"),
+            pytest.param("ci_vm", id="other-spelling"),
+        ],
+    )
+    def test_no_lab_label_warning_elsewhere(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf({"j": _job(runs_on)}, on=["pull_request"], permissions={"contents": "read"})
+        _, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert "LAB-LABEL" not in out, out
+
+    def test_a_refused_literal_form_is_red_and_not_also_warned(self, tmp_path: Path) -> None:
+        runs_on = LIT_FORM.replace("run_attempt == 1", "run_attempt == 2")
+        body = _wf({"j": _job(runs_on)}, on=["pull_request"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 1 and "RED R1 FORM" in out and "LAB-LABEL" not in out, out
