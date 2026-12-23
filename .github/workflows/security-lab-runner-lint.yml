@@ -55,8 +55,10 @@ jobs:
             pull_request the workflow file is read from the pull request itself, so a
             pull request can change runs-on. The term only keeps a fork's code from
             riding an unchanged workflow. The boundary is the runner's own settings:
-            which repositories and workflows may use its group, and approval for
-            workflows from forks. A branch pushed to this repository by an automated
+            which repositories and workflows may use its group, the group's "allow
+            public repositories" setting (it matters most on a public repository), and
+            approval for workflows from all outside contributors (the default asks
+            only first-time contributors). A branch pushed to this repository by an automated
             dependency updater counts as same-repository. The first-attempt term is
             hygiene, not security: every re-run of such a job runs on the hosted
             label, which is billed and may be a different image; the way back to the
@@ -198,7 +200,7 @@ jobs:
               r"\A" + re.escape(_OPEN) + r" vars\.A8_LAB_RUNNER \|\| '([^'\s]*)' \}\}\Z"
           )
           PR_FORM_TEXT = (
-              f"{_OPEN} github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<hosted label>' }}"
+              _OPEN + " github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<hosted label>' }}"
           )
           LONG_FORM_TEXT = (
               _OPEN
@@ -572,7 +574,7 @@ jobs:
                               if is_keyed and non_pr:
                                   r3_red.append(
                                       f"R3 KEYED-NONPR {where}: holds id-token: write and runs on "
-                                      f"{', '.join(non_pr)}; a keyed moved job keeps {PR_FORM_TEXT}"
+                                      f"{', '.join(non_pr)}; a keyed moved job keeps {LONG_FORM_TEXT}"
                                   )
 
               return r1_red, r3_red, r4_red, moved, keyed_moved

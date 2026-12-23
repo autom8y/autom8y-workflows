@@ -1410,3 +1410,11 @@ class TestR1SameRepositoryAndFirstAttemptTerms:
         ok, detail = lint._valid_pr_form("ubuntu-latest-" + "x", allow_empty_fallback=False)
         assert not ok
         assert "github.run_attempt == 1 && vars.A8_LAB_RUNNER || '<hosted label>' }} (preferred)" in detail
+
+    @pytest.mark.parametrize("name", ["PR_FORM_TEXT", "LONG_FORM_TEXT", "ALLOW_FORM_TEXT"])
+    def test_each_printed_form_filled_in_is_admitted(self, name: str) -> None:
+        """A form copied from a refusal and filled in must pass the matcher it came from."""
+        text = getattr(lint, name)
+        assert text.startswith("${{ ") and text.endswith(" }}"), text
+        filled = text.replace("<hosted label>", "ubuntu-latest").replace("<labels>", '["a8-lab"]')
+        assert lint._valid_pr_form(filled, allow_empty_fallback=False) == (True, "ubuntu-latest")
