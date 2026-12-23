@@ -37,12 +37,19 @@ jobs:
             exact PR-only GitHub Actions expressions:
                 github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<fallback>'
                 github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || '<fallback>'
+                github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && vars.A8_LAB_RUNNER || '<fallback>'
+                github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && vars.A8_LAB_RUNNER_1A || '<fallback>'
                 github.event_name == 'pull_request' && contains(fromJSON('<labels>'), vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || '<fallback>'
             each wrapped in standard GitHub Actions expression braces with single spaces
             as shown, where <fallback> is a known GitHub-hosted Linux label (or '' for a
             reusable workflow `with:` input that falls back to a hosted label when empty).
             A8_LAB_RUNNER_1A is the one second variable name, admitted in the plain
             PR-only form alone; any other name that contains A8_LAB_RUNNER reads RED.
+            The two longer forms add a same-repository term and a first-attempt term,
+            so a fork's pull request and a re-run both take the fallback. The two terms
+            come together, in that order, right after the event term, and only in the
+            plain form: one without the other, the other order, another attempt number
+            or another comparison reads RED.
             In the allow-list form, <labels> is a compact JSON array literal
             (no spaces, no escapes) of one or more distinct strings, each in
             LAB_RUNNER_ALLOW (a8-lab, a8-pr), so the variable reaches the lab only when
@@ -171,7 +178,10 @@ jobs:
           PR_FORM_RE = re.compile(
               r"\A"
               + re.escape(_OPEN)
-              + r" github\.event_name == 'pull_request' && vars\.A8_LAB_RUNNER(?:_1A)? \|\| '([^'\s]*)' \}\}\Z"
+              + r" github\.event_name == 'pull_request'"
+              + r"(?: && github\.event\.pull_request\.head\.repo\.full_name == github\.repository"
+              + r" && github\.run_attempt == 1)?"
+              + r" && vars\.A8_LAB_RUNNER(?:_1A)? \|\| '([^'\s]*)' \}\}\Z"
           )
           RETIRED_FORM_RE = re.compile(
               r"\A" + re.escape(_OPEN) + r" vars\.A8_LAB_RUNNER \|\| '([^'\s]*)' \}\}\Z"

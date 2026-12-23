@@ -1307,3 +1307,93 @@ class TestHiddenContent:
             out += more
         assert not any(line.startswith("::") for line in out.splitlines())
         assert lint._plain("RED a##[stop-commands]b\n::c") == "RED a## [stop-commands]b\\n::c"
+
+
+TERMS = "github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1"
+LONG_FORM = "${{ github.event_name == 'pull_request' && " + TERMS + " && vars.A8_LAB_RUNNER || 'ubuntu-slim' }}"
+LONG_FORM_1A = LONG_FORM.replace("vars.A8_LAB_RUNNER ", "vars.A8_LAB_RUNNER_1A ")
+
+
+class TestR1SameRepositoryAndFirstAttemptTerms:
+    """The plain form may carry a same-repository term and a first-attempt term, together."""
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(LONG_FORM, id="first-name"),
+            pytest.param(LONG_FORM_1A, id="second-name"),
+            pytest.param(LONG_FORM.replace("ubuntu-slim", "ubuntu-latest"), id="latest-fallback"),
+            pytest.param(PR_FORM, id="shorter-form-still-admitted"),
+            pytest.param(SECOND_VAR_FORM, id="shorter-form-second-name-still-admitted"),
+        ],
+    )
+    def test_admitted_forms_are_green(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf({"j": _job(runs_on)}, on=["pull_request", "push"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 0, out
+        assert "lab-runner-form-lint: GREEN (moved jobs 1," in out
+
+    def test_long_form_in_a_with_input_takes_an_empty_fallback(self) -> None:
+        value = LONG_FORM.replace("'ubuntu-slim'", "''")
+        assert lint._valid_pr_form(value, allow_empty_fallback=True) == (True, "")
+        assert not lint._valid_pr_form(value, allow_empty_fallback=False)[0]
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(LONG_FORM.replace(" && github.run_attempt == 1", ""), id="same-repository-term-alone"),
+            pytest.param(
+                LONG_FORM.replace("github.event.pull_request.head.repo.full_name == github.repository && ", ""),
+                id="first-attempt-term-alone",
+            ),
+            pytest.param(
+                "${{ github.event_name == 'pull_request' && github.run_attempt == 1 && "
+                "github.event.pull_request.head.repo.full_name == github.repository && "
+                "vars.A8_LAB_RUNNER || 'ubuntu-slim' }}",
+                id="terms-in-the-other-order",
+            ),
+            pytest.param(LONG_FORM.replace("run_attempt == 1", "run_attempt == 2"), id="second-attempt"),
+            pytest.param(LONG_FORM.replace("run_attempt == 1", "run_attempt != 1"), id="not-first-attempt"),
+            pytest.param(LONG_FORM.replace("run_attempt == 1", "run_attempt >= 1"), id="any-attempt"),
+            pytest.param(LONG_FORM.replace("run_attempt == 1", "run_attempt == 10"), id="attempt-ten"),
+            pytest.param(LONG_FORM.replace("run_attempt == 1", "run_attempt == '1'"), id="quoted-attempt"),
+            pytest.param(LONG_FORM.replace("full_name == github", "full_name != github"), id="not-same-repository"),
+            pytest.param(LONG_FORM.replace("head.repo", "base.repo"), id="base-repository"),
+            pytest.param(LONG_FORM.replace("== github.repository", "== github.repository_owner"), id="owner-only"),
+            pytest.param(LONG_FORM.replace("== github.repository", "== 'owner/repo'"), id="literal-repository"),
+            pytest.param(
+                LONG_FORM.replace("github.event_name == 'pull_request' && ", ""), id="terms-without-the-event-term"
+            ),
+            pytest.param(
+                "${{ " + TERMS + " && github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || 'ubuntu-slim' }}",
+                id="terms-before-the-event-term",
+            ),
+            pytest.param(LONG_FORM.replace(TERMS + " && ", TERMS + " && " + TERMS + " && "), id="terms-twice"),
+            pytest.param(LONG_FORM.replace(" && vars.", " || vars."), id="or-before-the-variable"),
+            pytest.param(LONG_FORM.replace(TERMS, "(" + TERMS + ")"), id="terms-in-brackets"),
+            pytest.param(LONG_FORM.replace(TERMS, TERMS.replace(" && ", " || ")), id="terms-joined-by-or"),
+            pytest.param(LONG_FORM.replace("ubuntu-slim", "self-hosted"), id="unknown-fallback"),
+            pytest.param(LONG_FORM.replace("'pull_request'", "'pull_request_target'"), id="pull-request-target"),
+            pytest.param(LONG_FORM.replace("  ", " ").replace(" && github.run", "  && github.run"), id="double-space"),
+            pytest.param(LONG_FORM_1A.replace("_1A", "_1B"), id="third-name"),
+            pytest.param(
+                "${{ github.event_name == 'pull_request' && " + TERMS + " && contains(fromJSON('[\"a8-lab\"]'), "
+                "vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || 'ubuntu-slim' }}",
+                id="terms-on-the-allow-list-form",
+            ),
+        ],
+    )
+    def test_any_other_shape_is_red(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf({"j": _job(runs_on)}, on=["pull_request"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 1, out
+        assert "RED R1" in out
+
+    def test_long_form_job_is_still_read_by_r3(self, tmp_path: Path) -> None:
+        """A keyed job on the long form is moved, so R3 and R5 still read it."""
+        job = _job(LONG_FORM)
+        job["permissions"] = {"id-token": "write", "contents": "read"}
+        body = _wf({"j": job}, on=["pull_request", "push"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 1, out
+        assert "RED R" in out and "gates.yml" in out
