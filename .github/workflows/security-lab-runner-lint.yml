@@ -169,6 +169,12 @@ jobs:
                               LAB_ROUTE_LABELS and no admitted variable, so R1's form
                               check never read it. Read as text: a comment is not a
                               value, but the label inside any expression counts.
+                              It is a drift aid, not a control. It does not read a
+                              label that reaches runs-on through a matrix value or
+                              through a reusable workflow's input default, and a
+                              label built at run time (format(), join()) evades it.
+                              It reads every job-level with: value, so an input
+                              that is not a runner input can warn too.
             Not read here: a remote callee's own jobs, and a runner registered with a
             hosted label name (a server-side invariant: no owned runner carries one).
 
