@@ -7,14 +7,17 @@ references A8_LAB_RUNNER (in any letter case); R5 reads every job, however it is
 routed:
 
 R1 (PR-only form and no indirect routing):
-  Every runs-on or with: value referencing A8_LAB_RUNNER must be one of two
+  Every runs-on or with: value referencing A8_LAB_RUNNER must be one of these
   exact PR-only GitHub Actions expressions:
       github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<fallback>'
+      github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || '<fallback>'
       github.event_name == 'pull_request' && contains(fromJSON('<labels>'), vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || '<fallback>'
   each wrapped in standard GitHub Actions expression braces with single spaces
   as shown, where <fallback> is a known GitHub-hosted Linux label (or '' for a
   reusable workflow `with:` input that falls back to a hosted label when empty).
-  In the second (allow-list) form, <labels> is a compact JSON array literal
+  A8_LAB_RUNNER_1A is the one second variable name, admitted in the plain
+  PR-only form alone; any other name that contains A8_LAB_RUNNER reads RED.
+  In the allow-list form, <labels> is a compact JSON array literal
   (no spaces, no escapes) of one or more distinct strings, each in
   LAB_RUNNER_ALLOW (a8-lab, a8-pr), so the variable reaches the lab only when
   it names a listed label.
@@ -142,7 +145,7 @@ _OPEN = "$" + "{{"
 PR_FORM_RE = re.compile(
     r"\A"
     + re.escape(_OPEN)
-    + r" github\.event_name == 'pull_request' && vars\.A8_LAB_RUNNER \|\| '([^'\s]*)' \}\}\Z"
+    + r" github\.event_name == 'pull_request' && vars\.A8_LAB_RUNNER(?:_1A)? \|\| '([^'\s]*)' \}\}\Z"
 )
 RETIRED_FORM_RE = re.compile(
     r"\A" + re.escape(_OPEN) + r" vars\.A8_LAB_RUNNER \|\| '([^'\s]*)' \}\}\Z"
