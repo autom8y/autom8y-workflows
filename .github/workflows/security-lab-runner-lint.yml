@@ -50,6 +50,17 @@ jobs:
             come together, in that order, right after the event term, and only in the
             plain form: one without the other, the other order, another attempt number
             or another comparison reads RED.
+            What the two terms are not. Neither this lint nor the same-repository term
+            is the boundary that keeps untrusted code off a self-hosted runner: on
+            pull_request the workflow file is read from the pull request itself, so a
+            pull request can change runs-on. The term only keeps a fork's code from
+            riding an unchanged workflow. The boundary is the runner's own settings:
+            which repositories and workflows may use its group, and approval for
+            workflows from forks. A branch pushed to this repository by an automated
+            dependency updater counts as same-repository. The first-attempt term is
+            hygiene, not security: every re-run of such a job runs on the hosted
+            label, which is billed and may be a different image; the way back to the
+            other runner is a new run, not a re-run.
             In the allow-list form, <labels> is a compact JSON array literal
             (no spaces, no escapes) of one or more distinct strings, each in
             LAB_RUNNER_ALLOW (a8-lab, a8-pr), so the variable reaches the lab only when
@@ -188,6 +199,12 @@ jobs:
           )
           PR_FORM_TEXT = (
               f"{_OPEN} github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<hosted label>' }}"
+          )
+          LONG_FORM_TEXT = (
+              _OPEN
+              + " github.event_name == 'pull_request'"
+              + " && github.event.pull_request.head.repo.full_name == github.repository"
+              + " && github.run_attempt == 1 && vars.A8_LAB_RUNNER || '<hosted label>' }}"
           )
           # The allow-list form (autom8y-data#772): the variable reaches the lab only when it
           # names a label in this fixed set. The set lives here, not in any variable.
@@ -417,7 +434,7 @@ jobs:
                   return False, f"unknown fallback label {fallback!r}"
               if RETIRED_FORM_RE.match(value):
                   return False, "retired plain form sends non-PR events to the lab"
-              return False, f"must be {PR_FORM_TEXT} or {ALLOW_FORM_TEXT}"
+              return False, f"must be {LONG_FORM_TEXT} (preferred), {PR_FORM_TEXT} or {ALLOW_FORM_TEXT}"
 
 
           def _scan_mapping_for_deploy_role(mapping: object, hits: set[str]) -> None:

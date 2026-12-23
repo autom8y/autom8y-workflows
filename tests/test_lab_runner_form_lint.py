@@ -1376,6 +1376,12 @@ class TestR1SameRepositoryAndFirstAttemptTerms:
             pytest.param(LONG_FORM.replace("'pull_request'", "'pull_request_target'"), id="pull-request-target"),
             pytest.param(LONG_FORM.replace("  ", " ").replace(" && github.run", "  && github.run"), id="double-space"),
             pytest.param(LONG_FORM_1A.replace("_1A", "_1B"), id="third-name"),
+            pytest.param(LONG_FORM + " && true", id="text-after-the-closing-braces"),
+            pytest.param(LONG_FORM + LONG_FORM, id="a-second-expression-joined-after"),
+            pytest.param("x" + LONG_FORM, id="text-before-the-opening-braces"),
+            pytest.param("${{ true }}" + LONG_FORM, id="a-second-expression-joined-before"),
+            pytest.param(PR_FORM + " ", id="short-form-trailing-space"),
+            pytest.param(" " + PR_FORM, id="short-form-leading-space"),
             pytest.param(
                 "${{ github.event_name == 'pull_request' && " + TERMS + " && contains(fromJSON('[\"a8-lab\"]'), "
                 "vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || 'ubuntu-slim' }}",
@@ -1389,11 +1395,18 @@ class TestR1SameRepositoryAndFirstAttemptTerms:
         assert rc == 1, out
         assert "RED R1" in out
 
-    def test_long_form_job_is_still_read_by_r3(self, tmp_path: Path) -> None:
-        """A keyed job on the long form is moved, so R3 and R5 still read it."""
+    def test_keyed_job_on_the_long_form_is_still_moved_and_reads_r5(self, tmp_path: Path) -> None:
+        """A keyed job on the long form is counted as moved and keyed, and R5 refuses it.
+        R3 does not fire: the job is on an admitted pull-request-only form."""
         job = _job(LONG_FORM)
         job["permissions"] = {"id-token": "write", "contents": "read"}
         body = _wf({"j": job}, on=["pull_request", "push"], permissions={"contents": "read"})
         rc, out = _run_lint(tmp_path, {"gates.yml": body})
         assert rc == 1, out
-        assert "RED R" in out and "gates.yml" in out
+        assert "RED R5 OWNED-KEYED gates.yml:j: a job not provably on a GitHub-hosted runner holds oidc" in out
+        assert "RED (0 R1, 0 R3, 0 R4, 1 R5; moved jobs 1, keyed moved jobs 1, owned jobs 1," in out
+
+    def test_refusal_names_the_long_form_as_preferred(self) -> None:
+        ok, detail = lint._valid_pr_form("ubuntu-latest-" + "x", allow_empty_fallback=False)
+        assert not ok
+        assert "github.run_attempt == 1 && vars.A8_LAB_RUNNER || '<hosted label>' }} (preferred)" in detail
