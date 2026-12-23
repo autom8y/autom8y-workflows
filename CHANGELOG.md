@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   YAML does not read as text exits 2. Control characters in file text are escaped in output.
 
 ### Changed
+- **Lab-runner lint R1 admits one second variable name.** `scripts/lab_runner_form_lint.py`
+  (and its copy in `security-lab-runner-lint.yml`) now also accepts
+  `github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || '<hosted label>'`.
+  Only that name, and only in the plain pull-request-only form: any other name that
+  contains `A8_LAB_RUNNER`, the allow-list form on the second name, the retired plain
+  form, letter-case variants and extra clauses still read `RED R1`. R3, R4 and R5 apply to
+  a job on the second name exactly as to one on the first.
 - **Lab-runner lint R1 admits a fixed lab-runner list.** `scripts/lab_runner_form_lint.py`
   (and its copy in `security-lab-runner-lint.yml`) now also accepts the pull-request-only
   form that checks the variable against a label list first:

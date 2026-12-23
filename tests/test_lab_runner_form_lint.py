@@ -481,6 +481,88 @@ SHARED_GITLEAKS = (
 )
 
 
+SECOND_VAR_FORM = "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || 'ubuntu-slim' }}"
+
+
+class TestR1SecondVariableName:
+    """A8_LAB_RUNNER_1A is admitted in the plain PR-only form alone."""
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(SECOND_VAR_FORM, id="slim-fallback"),
+            pytest.param(SECOND_VAR_FORM.replace("ubuntu-slim", "ubuntu-latest"), id="latest-fallback"),
+        ],
+    )
+    def test_second_name_in_the_plain_form_is_green(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf({"j": _job(runs_on)}, on=["pull_request", "push"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 0, out
+        assert "lab-runner-form-lint: GREEN (moved jobs 1," in out
+
+    def test_second_name_in_a_with_input_takes_an_empty_fallback(self, tmp_path: Path) -> None:
+        ok, detail = lint._valid_pr_form(
+            SECOND_VAR_FORM.replace("'ubuntu-slim'", "''"), allow_empty_fallback=True
+        )
+        assert (ok, detail) == (True, "")
+        ok, _ = lint._valid_pr_form(
+            SECOND_VAR_FORM.replace("'ubuntu-slim'", "''"), allow_empty_fallback=False
+        )
+        assert not ok
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(SECOND_VAR_FORM.replace("_1A", "_1B"), id="third-name"),
+            pytest.param(SECOND_VAR_FORM.replace("_1A", "_2"), id="other-suffix"),
+            pytest.param(SECOND_VAR_FORM.replace("_1A", "_1A_X"), id="longer-name"),
+            pytest.param(SECOND_VAR_FORM.replace("_1A", "_1a"), id="lower-suffix"),
+            pytest.param(SECOND_VAR_FORM.replace("A8_LAB_RUNNER_1A", "a8_lab_runner_1a"), id="lower-name"),
+            pytest.param(SECOND_VAR_FORM.replace("github.event_name == 'pull_request' && ", ""), id="retired-plain"),
+            pytest.param(SECOND_VAR_FORM.replace("'pull_request'", "'pull_request_target'"), id="pull-request-target"),
+            pytest.param(SECOND_VAR_FORM.replace(" == ", " != "), id="negated-guard"),
+            pytest.param(SECOND_VAR_FORM.replace("ubuntu-slim", "self-hosted"), id="unknown-fallback"),
+            pytest.param(SECOND_VAR_FORM.replace(" || ", " && vars.X || "), id="extra-clause"),
+            pytest.param(
+                "${{ github.event_name == 'pull_request' && contains(fromJSON('[\"a8-lab\"]'), "
+                "vars.A8_LAB_RUNNER_1A) && vars.A8_LAB_RUNNER_1A || 'ubuntu-slim' }}",
+                id="allow-list-form-on-second-name",
+            ),
+            pytest.param(
+                "${{ github.event_name == 'pull_request' && contains(fromJSON('[\"a8-lab\"]'), "
+                "vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER_1A || 'ubuntu-slim' }}",
+                id="allow-list-checks-first-yields-second",
+            ),
+        ],
+    )
+    def test_every_other_shape_of_a_second_name_is_red(self, tmp_path: Path, runs_on: str) -> None:
+        body = _wf({"j": _job(runs_on)}, on=["pull_request", "push"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 1, out
+        assert "RED R1" in out
+
+    def test_second_name_outside_runs_on_is_red(self, tmp_path: Path) -> None:
+        job = _job("ubuntu-latest", env={"R": "${{ vars.A8_LAB_RUNNER_1A }}"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": _wf({"j": job})})
+        assert rc == 1, out
+        assert "RED R1" in out
+
+    def test_keyed_second_name_job_reads_like_the_first(self, tmp_path: Path) -> None:
+        keyed = _wf({"j": _job(SECOND_VAR_FORM)}, on=["pull_request", "push"], permissions=OIDC)
+        first = keyed.replace("A8_LAB_RUNNER_1A", "A8_LAB_RUNNER")
+        rc_second, out_second = _run_lint(tmp_path / "second", {"gates.yml": keyed})
+        rc_first, out_first = _run_lint(tmp_path / "first", {"gates.yml": first})
+        assert rc_second == rc_first, (out_second, out_first)
+        assert rc_second == 1
+        assert "R5 OWNED-KEYED" in out_second
+
+    def test_a_stored_value_on_a_second_name_job_is_red_r4(self, tmp_path: Path) -> None:
+        job = _job(SECOND_VAR_FORM, env={"T": "${{ secrets.SOME_VALUE }}"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": _wf({"j": job}, permissions={"contents": "read"})})
+        assert rc == 1, out
+        assert "RED R4" in out
+
+
 class TestR1AllowListForm:
     def test_helper_builds_the_772_form_byte_for_byte(self) -> None:
         assert ALLOW_772 == (
