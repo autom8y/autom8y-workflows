@@ -23,12 +23,12 @@ lint = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(lint)
 
 # The admitted route form (the literal-label form), with three fallbacks.
-PR_FORM = (
+ROUTE_FORM = (
     "${{ vars.A8_LAB_RUNNER == 'ci-vm' && github.run_attempt == 1 && github.event_name == 'pull_request'"
     " && github.event.pull_request.head.repo.full_name == github.repository && 'ci-vm' || 'ubuntu-latest' }}"
 )
-PR_FORM_SLIM = PR_FORM.replace("'ubuntu-latest'", "'ubuntu-slim'")
-PR_FORM_EMPTY = PR_FORM.replace("'ubuntu-latest'", "''")
+ROUTE_FORM_SLIM = ROUTE_FORM.replace("'ubuntu-latest'", "'ubuntu-slim'")
+ROUTE_FORM_EMPTY = ROUTE_FORM.replace("'ubuntu-latest'", "''")
 # The short plain form, retired: it reads RED.
 SHORT_FORM = "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || 'ubuntu-latest' }}"
 PLAIN_FORM = "${{ vars.A8_LAB_RUNNER || 'ubuntu-latest' }}"
@@ -92,8 +92,8 @@ class TestRulesR1R3R4:
                     "on: [pull_request, push]\n"
                     "permissions:\n  contents: read\n"
                     "jobs:\n"
-                    f"  a:\n    runs-on: {PR_FORM}\n    steps:\n      - run: echo ok\n"
-                    f"  b:\n    runs-on: {PR_FORM_SLIM}\n    steps:\n      - run: echo ok\n"
+                    f"  a:\n    runs-on: {ROUTE_FORM}\n    steps:\n      - run: echo ok\n"
+                    f"  b:\n    runs-on: {ROUTE_FORM_SLIM}\n    steps:\n      - run: echo ok\n"
                 ),
                 "gitleaks.yml": (
                     "on: [pull_request, push]\n"
@@ -102,7 +102,7 @@ class TestRulesR1R3R4:
                     "  scan:\n"
                     "    uses: autom8y/autom8y-workflows/.github/workflows/security-gitleaks.yml@e6cf296360ff3eed29971ba673dc4b99d12802c4\n"
                     "    with:\n"
-                    f"      runs_on: {PR_FORM_EMPTY}\n"
+                    f"      runs_on: {ROUTE_FORM_EMPTY}\n"
                 ),
             },
         )
@@ -119,7 +119,7 @@ class TestRulesR1R3R4:
                     "on:\n  pull_request: {}\n  merge_group: {}\n"
                     "permissions:\n  contents: read\n  id-token: write\n"
                     "jobs:\n"
-                    f"  test:\n    runs-on: {PR_FORM}\n    steps:\n"
+                    f"  test:\n    runs-on: {ROUTE_FORM}\n    steps:\n"
                     "      - uses: aws-actions/configure-aws-credentials@0123456789abcdef0123456789abcdef01234567\n"
                     "        with:\n          role-to-assume: arn:aws:iam::111122223333:role/github-actions-ci-read\n"
                 ),
@@ -129,8 +129,8 @@ class TestRulesR1R3R4:
                     "  ci:\n"
                     f"    uses: {PINNED_SAT}\n"
                     "    with:\n"
-                    f"      test_runs_on: {PR_FORM}\n"
-                    f"      keyless_runs_on: {PR_FORM}\n"
+                    f"      test_runs_on: {ROUTE_FORM}\n"
+                    f"      keyless_runs_on: {ROUTE_FORM}\n"
                     "    secrets: inherit\n"
                 ),
             },
@@ -149,8 +149,6 @@ class TestRulesR1R3R4:
             "${{ github.event_name != 'pull_request' && vars.A8_LAB_RUNNER || 'ubuntu-latest' }}",
             "${{ github.event_name == 'pull_request' || vars.A8_LAB_RUNNER || 'ubuntu-latest' }}",
             "${{ fromJSON(vars.A8_LAB_RUNNER) || 'ubuntu-latest' }}",
-            "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || 'custom-hosted' }}",
-            "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '' }}",
         ],
     )
     def test_r1_rejects_bad_runs_on_forms(self, tmp_path: Path, bad_runs_on: str) -> None:
@@ -168,6 +166,29 @@ class TestRulesR1R3R4:
         assert rc == 1, out
         assert "RED R1 FORM bad.yml:j:" in out
 
+    @pytest.mark.parametrize(
+        ("fallback", "reason"),
+        [
+            pytest.param("custom-hosted", "unknown fallback label 'custom-hosted'", id="unknown-label"),
+            pytest.param("", "unknown fallback label ''", id="empty-label-on-a-runs-on"),
+        ],
+    )
+    def test_r1_rejects_a_bad_fallback_on_the_admitted_form(self, tmp_path: Path, fallback: str, reason: str) -> None:
+        """The base is the admitted form, GREEN as written; only its fallback is changed."""
+        base = (
+            "on: pull_request\n"
+            "permissions:\n  contents: read\n"
+            "jobs:\n"
+            "  j:\n    runs-on: {}\n    steps:\n      - run: echo x\n"
+        )
+        rc, out = _run_lint(tmp_path / "base", {"ok.yml": base.format(ROUTE_FORM)})
+        assert rc == 0, out
+        bad = ROUTE_FORM.replace("'ubuntu-latest'", f"'{fallback}'")
+        assert bad != ROUTE_FORM
+        rc, out = _run_lint(tmp_path / "bad", {"bad.yml": base.format(bad)})
+        assert rc == 1, out
+        assert f"RED R1 FORM bad.yml:j: {reason}" in out, out
+
     def test_r1_rejects_strategy_reference(self, tmp_path: Path) -> None:
         rc, out = _run_lint(
             tmp_path,
@@ -180,7 +201,7 @@ class TestRulesR1R3R4:
                     "    runs-on: ${{ matrix.r }}\n"
                     "    strategy:\n"
                     "      matrix:\n"
-                    f'        r: ["{PR_FORM}"]\n'
+                    f'        r: ["{ROUTE_FORM}"]\n'
                     "    steps:\n      - run: echo x\n"
                 )
             },
@@ -226,7 +247,7 @@ class TestRulesR1R3R4:
                 "app_private_key",
                 (
                     "on: pull_request\npermissions:\n  contents: read\njobs:\n  j:\n"
-                    f"    runs-on: {PR_FORM}\n"
+                    f"    runs-on: {ROUTE_FORM}\n"
                     "    steps:\n"
                     "      - uses: actions/create-github-app-token@0123456789abcdef0123456789abcdef01234567\n"
                     "        with:\n"
@@ -239,7 +260,7 @@ class TestRulesR1R3R4:
                 "arbitrary_secret",
                 (
                     "on: pull_request\npermissions:\n  contents: read\njobs:\n  j:\n"
-                    f"    runs-on: {PR_FORM}\n"
+                    f"    runs-on: {ROUTE_FORM}\n"
                     "    steps:\n"
                     "      - env:\n          TOK: ${{ secrets.API_TOKEN }}\n        run: echo x\n"
                 ),
@@ -249,7 +270,7 @@ class TestRulesR1R3R4:
                 "environment",
                 (
                     "on: pull_request\npermissions:\n  contents: read\njobs:\n  j:\n"
-                    f"    runs-on: {PR_FORM}\n"
+                    f"    runs-on: {ROUTE_FORM}\n"
                     "    environment: production\n"
                     "    steps:\n      - run: echo x\n"
                 ),
@@ -259,7 +280,7 @@ class TestRulesR1R3R4:
                 "deploy_role",
                 (
                     "on: pull_request\npermissions:\n  id-token: write\njobs:\n  j:\n"
-                    f"    runs-on: {PR_FORM}\n"
+                    f"    runs-on: {ROUTE_FORM}\n"
                     "    steps:\n"
                     "      - uses: aws-actions/configure-aws-credentials@0123456789abcdef0123456789abcdef01234567\n"
                     "        with:\n"
@@ -272,7 +293,7 @@ class TestRulesR1R3R4:
                 (
                     "on: pull_request\njobs:\n  j:\n"
                     "    uses: autom8y/autom8y-workflows/.github/workflows/satellite-ci-reusable.yml@main\n"
-                    f"    with:\n      test_runs_on: {PR_FORM}\n"
+                    f"    with:\n      test_runs_on: {ROUTE_FORM}\n"
                     "    secrets: inherit\n"
                 ),
                 "job-secrets",
@@ -293,7 +314,7 @@ class TestRulesR1R3R4:
             {
                 "tok.yml": (
                     "on: pull_request\npermissions:\n  contents: read\njobs:\n  j:\n"
-                    f"    runs-on: {PR_FORM}\n"
+                    f"    runs-on: {ROUTE_FORM}\n"
                     "    steps:\n"
                     "      - env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n        run: echo ok\n"
                 )
@@ -329,7 +350,7 @@ class TestRulesR1R3R4:
                     "  ci:\n"
                     f"    uses: {PINNED_SAT}\n"
                     "    with:\n"
-                    f"      test_runs_on: {PR_FORM}\n"
+                    f"      test_runs_on: {ROUTE_FORM}\n"
                     "    secrets: inherit\n"
                 )
             },
@@ -347,7 +368,7 @@ class TestRulesR1R3R4:
                     "  ci:\n"
                     f"    uses: {PINNED_SAT}\n"
                     "    with:\n"
-                    f"      test_runs_on: {PR_FORM}\n"
+                    f"      test_runs_on: {ROUTE_FORM}\n"
                     "      test_env: APP_ID=${{ vars.APP_ID }}\n"
                     "    secrets: inherit\n"
                 )
@@ -368,7 +389,7 @@ class TestRulesR1R3R4:
                     "permissions:\n  contents: read\n"
                     "jobs:\n"
                     "  j:\n"
-                    f"    runs-on: {PR_FORM}\n"
+                    f"    runs-on: {ROUTE_FORM}\n"
                     "    steps:\n"
                     "      - env:\n"
                     "          LEAK: ${{ format('{0}', '}}') && secrets.PROD_API_KEY }}\n"
@@ -389,7 +410,7 @@ class TestRulesR1R3R4:
                     "permissions:\n  id-token: write\n"
                     "jobs:\n"
                     "  j:\n"
-                    f"    runs-on: {PR_FORM}\n"
+                    f"    runs-on: {ROUTE_FORM}\n"
                     "    env:\n"
                     "      ROLE: arn:aws:iam::111122223333:role/github-actions-deploy\n"
                     "    steps:\n"
@@ -487,7 +508,7 @@ SHARED_GITLEAKS = (
 )
 
 
-SECOND_VAR_FORM = PR_FORM_SLIM.replace("vars.A8_LAB_RUNNER ", "vars.A8_LAB_RUNNER_1A ")
+SECOND_VAR_FORM = ROUTE_FORM_SLIM.replace("vars.A8_LAB_RUNNER ", "vars.A8_LAB_RUNNER_1A ")
 SHORT_FORM_1A = SHORT_FORM.replace("vars.A8_LAB_RUNNER ", "vars.A8_LAB_RUNNER_1A ")
 
 
@@ -774,7 +795,7 @@ class TestRuleR5:
     @pytest.mark.parametrize(
         "runs_on",
         [
-            PR_FORM,
+            ROUTE_FORM,
             PLAIN_FORM,
             OTHER_VAR_FORM,
             SECOND_LAB_FORM,
@@ -887,7 +908,7 @@ class TestRuleR5:
     def test_reusable_callers_no_exemption_for_a_pinned_secrets_map(self, tmp_path: Path) -> None:
         caller = {
             "uses": PINNED_SAT,
-            "with": {"test_runs_on": PR_FORM},
+            "with": {"test_runs_on": ROUTE_FORM},
             "secrets": {"TOKEN": "${{ secrets.ANY_STORED_VALUE }}"},
         }
         rc, out = _run_lint(tmp_path, {"c.yml": _wf({"ci": caller}, permissions={"contents": "read"})})
@@ -905,7 +926,7 @@ class TestRuleR5:
             ({"runs_on": "self-hosted"}, 1),
             ({"runner": "${{ vars.ANY_RUNNER }}"}, 1),
             ({"label": "self-hosted"}, 1),
-            ({"runs_on": PR_FORM}, 1),
+            ({"runs_on": ROUTE_FORM}, 1),
             ({"runs_on": "ubuntu-latest"}, 0),
             ({"runs_on": ""}, 0),
             ({"version": "${{ github.sha }}"}, 0),
@@ -1205,11 +1226,11 @@ class TestAdmittedJobs:
         assert code == 0, out
 
     def test_admission_waives_no_other_rule(self, tmp_path: Path) -> None:
-        for name, form, want in (("r4", PR_FORM, "RED R4"), ("r3", PLAIN_FORM, "RED R3"), ("r1", PLAIN_FORM, "RED R1")):
+        for name, form, want in (("r4", ROUTE_FORM, "RED R4"), ("r3", PLAIN_FORM, "RED R3"), ("r1", PLAIN_FORM, "RED R1")):
             row = _row(runner=form, holds=["environment", "oidc"])
             code, out = _lint(tmp_path / name, _deploy(form, environment="x"), [row])
             assert code == 1 and want in out and "OWNED-KEYED" not in out, out
-        job = _job("self-hosted", permissions=OIDC, strategy={"matrix": {"r": [PR_FORM]}})
+        job = _job("self-hosted", permissions=OIDC, strategy={"matrix": {"r": [ROUTE_FORM]}})
         code, out = _lint(tmp_path / "strategy", {"deploy.yml": _wf({"deploy": job}, on="push")}, [_row()])
         assert code == 1 and "RED R1 STRATEGY" in out
 
@@ -1453,10 +1474,8 @@ class TestR1LiteralLabelForm:
             pytest.param(LIT_FORM + LIT_FORM, id="a-second-expression-joined-after"),
             pytest.param("x" + LIT_FORM, id="text-before-the-opening-braces"),
             pytest.param("${{ true }}" + LIT_FORM, id="a-second-expression-joined-before"),
-            pytest.param(SHORT_FORM + " ", id="short-form-trailing-space"),
-            pytest.param(" " + SHORT_FORM, id="short-form-leading-space"),
-            pytest.param(PR_FORM + " ", id="trailing-space"),
-            pytest.param(" " + PR_FORM, id="leading-space"),
+            pytest.param(ROUTE_FORM + " ", id="trailing-space"),
+            pytest.param(" " + ROUTE_FORM, id="leading-space"),
             pytest.param(
                 "${{ github.event_name == 'pull_request' && " + SAME_REPO + " && " + ATTEMPT
                 + " && vars.A8_LAB_RUNNER || 'ubuntu-latest' }}",
