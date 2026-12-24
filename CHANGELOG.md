@@ -44,13 +44,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   YAML does not read as text exits 2. Control characters in file text are escaped in output.
 
 ### Changed
-- **Lab-runner lint R1 retires the short plain form.** `scripts/lab_runner_form_lint.py`
+- **BREAKING for callers that pin a new commit: lab-runner lint R1 retires the short plain
+  form.** `scripts/lab_runner_form_lint.py`
   (and its copy in `security-lab-runner-lint.yml`) no longer accepts
   `github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<hosted label>'` on either
   variable name. It reads `RED R1 FORM`, and the refusal names the literal-label form to use.
   In the short form the variable's value was itself the runner label. A caller must move
-  its route lines to the literal-label form before it pins this commit. The allow-list form
-  is unchanged. R3, R4, R5 and `WARN R1 LAB-LABEL` are unchanged.
+  its route lines to the literal-label form before it pins this commit, or in the same
+  change; a job still on the short form fails the lint at the new pin. The allow-list form
+  is unchanged for now. It is the last form in which the variable's value is the runner
+  label, and it is retired the same way once no caller uses it. R3, R4, R5 and `WARN R1 LAB-LABEL` are unchanged.
 - **Lab-runner lint R1 admits a literal-label form.** `scripts/lab_runner_form_lint.py`
   (and its copy in `security-lab-runner-lint.yml`) now also accepts, on either admitted
   variable name,
