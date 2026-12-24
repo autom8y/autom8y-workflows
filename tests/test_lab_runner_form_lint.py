@@ -22,9 +22,15 @@ assert _SPEC is not None and _SPEC.loader is not None
 lint = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(lint)
 
-PR_FORM = "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || 'ubuntu-latest' }}"
-PR_FORM_SLIM = "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || 'ubuntu-slim' }}"
-PR_FORM_EMPTY = "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '' }}"
+# The admitted route form (the literal-label form), with three fallbacks.
+PR_FORM = (
+    "${{ vars.A8_LAB_RUNNER == 'ci-vm' && github.run_attempt == 1 && github.event_name == 'pull_request'"
+    " && github.event.pull_request.head.repo.full_name == github.repository && 'ci-vm' || 'ubuntu-latest' }}"
+)
+PR_FORM_SLIM = PR_FORM.replace("'ubuntu-latest'", "'ubuntu-slim'")
+PR_FORM_EMPTY = PR_FORM.replace("'ubuntu-latest'", "''")
+# The short plain form, retired: it reads RED.
+SHORT_FORM = "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || 'ubuntu-latest' }}"
 PLAIN_FORM = "${{ vars.A8_LAB_RUNNER || 'ubuntu-latest' }}"
 PINNED_SAT = (
     "autom8y/autom8y-workflows/.github/workflows/satellite-ci-reusable.yml"
@@ -481,11 +487,16 @@ SHARED_GITLEAKS = (
 )
 
 
-SECOND_VAR_FORM = "${{ github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || 'ubuntu-slim' }}"
+SECOND_VAR_FORM = PR_FORM_SLIM.replace("vars.A8_LAB_RUNNER ", "vars.A8_LAB_RUNNER_1A ")
+SHORT_FORM_1A = SHORT_FORM.replace("vars.A8_LAB_RUNNER ", "vars.A8_LAB_RUNNER_1A ")
 
 
 class TestR1SecondVariableName:
-    """A8_LAB_RUNNER_1A is admitted in the plain PR-only form alone."""
+    """A8_LAB_RUNNER_1A is admitted in the literal-label form alone."""
+
+    def test_the_fixture_names_the_second_variable_once(self) -> None:
+        assert SECOND_VAR_FORM.count("A8_LAB_RUNNER_1A") == 1 and "A8_LAB_RUNNER " not in SECOND_VAR_FORM
+        assert SHORT_FORM_1A.count("A8_LAB_RUNNER_1A") == 1 and SHORT_FORM_1A != SHORT_FORM
 
     @pytest.mark.parametrize(
         "runs_on",
@@ -494,7 +505,7 @@ class TestR1SecondVariableName:
             pytest.param(SECOND_VAR_FORM.replace("ubuntu-slim", "ubuntu-latest"), id="latest-fallback"),
         ],
     )
-    def test_second_name_in_the_plain_form_is_green(self, tmp_path: Path, runs_on: str) -> None:
+    def test_second_name_in_the_literal_form_is_green(self, tmp_path: Path, runs_on: str) -> None:
         body = _wf({"j": _job(runs_on)}, on=["pull_request", "push"], permissions={"contents": "read"})
         rc, out = _run_lint(tmp_path, {"gates.yml": body})
         assert rc == 0, out
@@ -518,7 +529,9 @@ class TestR1SecondVariableName:
             pytest.param(SECOND_VAR_FORM.replace("_1A", "_1A_X"), id="longer-name"),
             pytest.param(SECOND_VAR_FORM.replace("_1A", "_1a"), id="lower-suffix"),
             pytest.param(SECOND_VAR_FORM.replace("A8_LAB_RUNNER_1A", "a8_lab_runner_1a"), id="lower-name"),
-            pytest.param(SECOND_VAR_FORM.replace("github.event_name == 'pull_request' && ", ""), id="retired-plain"),
+            pytest.param(SECOND_VAR_FORM.replace("github.event_name == 'pull_request' && ", ""), id="no-event-term"),
+            pytest.param(SHORT_FORM_1A, id="short-plain-form"),
+            pytest.param(SHORT_FORM_1A.replace("github.event_name == 'pull_request' && ", ""), id="retired-plain"),
             pytest.param(SECOND_VAR_FORM.replace("'pull_request'", "'pull_request_target'"), id="pull-request-target"),
             pytest.param(SECOND_VAR_FORM.replace(" == ", " != "), id="negated-guard"),
             pytest.param(SECOND_VAR_FORM.replace("ubuntu-slim", "self-hosted"), id="unknown-fallback"),
@@ -1329,8 +1342,6 @@ class TestR1LiteralLabelForm:
             pytest.param(LIT_FORM, id="first-name"),
             pytest.param(LIT_FORM_1A, id="second-name"),
             pytest.param(LIT_FORM.replace("ubuntu-latest", "ubuntu-slim"), id="slim-fallback"),
-            pytest.param(PR_FORM, id="shorter-form-still-admitted"),
-            pytest.param(SECOND_VAR_FORM, id="shorter-form-second-name-still-admitted"),
         ],
     )
     def test_admitted_forms_are_green(self, tmp_path: Path, runs_on: str) -> None:
@@ -1338,6 +1349,36 @@ class TestR1LiteralLabelForm:
         rc, out = _run_lint(tmp_path, {"gates.yml": body})
         assert rc == 0, out
         assert "lab-runner-form-lint: GREEN (moved jobs 1," in out
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param(SHORT_FORM, id="first-name"),
+            pytest.param(SHORT_FORM_1A, id="second-name"),
+            pytest.param(SHORT_FORM.replace("ubuntu-latest", "ubuntu-slim"), id="slim-fallback"),
+        ],
+    )
+    def test_the_short_plain_form_is_retired_and_red(self, tmp_path: Path, runs_on: str) -> None:
+        """Its variable's value was itself the runner label. The refusal says so and names the form to use."""
+        body = _wf({"j": _job(runs_on)}, on=["pull_request"], permissions={"contents": "read"})
+        rc, out = _run_lint(tmp_path, {"gates.yml": body})
+        assert rc == 1, out
+        assert out.count("RED R1") == 1, out
+        assert "the short plain form is retired" in out
+        assert "&& '<lab label>' || '<hosted label>' }}" in out
+
+    def test_the_short_plain_form_in_a_with_input_is_red(self) -> None:
+        value = SHORT_FORM.replace("'ubuntu-latest'", "''")
+        for allow in (True, False):
+            ok, detail = lint._valid_pr_form(value, allow_empty_fallback=allow)
+            assert not ok and "retired" in detail
+
+    def test_no_printed_form_is_the_short_one(self) -> None:
+        assert not hasattr(lint, "PR_FORM_TEXT") and not hasattr(lint, "PR_FORM_RE")
+        ok, detail = lint._valid_pr_form("ubuntu-latest-" + "x", allow_empty_fallback=False)
+        assert not ok and "&& vars.A8_LAB_RUNNER || '<hosted label>'" not in detail.replace(
+            "vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || '<hosted label>'", ""
+        )
 
     def test_literal_form_in_a_with_input_takes_an_empty_fallback(self) -> None:
         value = LIT_FORM.replace("'ubuntu-latest'", "''")
@@ -1412,8 +1453,10 @@ class TestR1LiteralLabelForm:
             pytest.param(LIT_FORM + LIT_FORM, id="a-second-expression-joined-after"),
             pytest.param("x" + LIT_FORM, id="text-before-the-opening-braces"),
             pytest.param("${{ true }}" + LIT_FORM, id="a-second-expression-joined-before"),
-            pytest.param(PR_FORM + " ", id="short-form-trailing-space"),
-            pytest.param(" " + PR_FORM, id="short-form-leading-space"),
+            pytest.param(SHORT_FORM + " ", id="short-form-trailing-space"),
+            pytest.param(" " + SHORT_FORM, id="short-form-leading-space"),
+            pytest.param(PR_FORM + " ", id="trailing-space"),
+            pytest.param(" " + PR_FORM, id="leading-space"),
             pytest.param(
                 "${{ github.event_name == 'pull_request' && " + SAME_REPO + " && " + ATTEMPT
                 + " && vars.A8_LAB_RUNNER || 'ubuntu-latest' }}",
@@ -1448,7 +1491,7 @@ class TestR1LiteralLabelForm:
         assert not ok
         assert "&& '<lab label>' || '<hosted label>' }} (preferred)" in detail
 
-    @pytest.mark.parametrize("name", ["PR_FORM_TEXT", "LITERAL_FORM_TEXT", "ALLOW_FORM_TEXT"])
+    @pytest.mark.parametrize("name", ["LITERAL_FORM_TEXT", "ALLOW_FORM_TEXT"])
     def test_each_printed_form_filled_in_is_admitted(self, name: str) -> None:
         """A form copied from a refusal and filled in must pass the matcher it came from."""
         text = getattr(lint, name)
@@ -1493,7 +1536,7 @@ class TestR1LiteralLabelForm:
         "runs_on",
         [
             pytest.param(LIT_FORM, id="admitted-literal-form"),
-            pytest.param(PR_FORM, id="short-form"),
+            pytest.param(SHORT_FORM, id="short-form"),
             pytest.param("ubuntu-latest", id="hosted"),
             pytest.param("ci-vm-2", id="longer-label"),
             pytest.param("my-ci-vm", id="label-as-a-suffix"),

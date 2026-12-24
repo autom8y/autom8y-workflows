@@ -35,17 +35,15 @@ jobs:
           R1 (PR-only form and no indirect routing):
             Every runs-on or with: value referencing A8_LAB_RUNNER must be one of these
             exact PR-only GitHub Actions expressions:
-                github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<fallback>'
-                github.event_name == 'pull_request' && vars.A8_LAB_RUNNER_1A || '<fallback>'
                 vars.A8_LAB_RUNNER == '<lab label>' && github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && '<lab label>' || '<fallback>'
                 vars.A8_LAB_RUNNER_1A == '<lab label>' && github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && '<lab label>' || '<fallback>'
                 github.event_name == 'pull_request' && contains(fromJSON('<labels>'), vars.A8_LAB_RUNNER) && vars.A8_LAB_RUNNER || '<fallback>'
             each wrapped in standard GitHub Actions expression braces with single spaces
             as shown, where <fallback> is a known GitHub-hosted Linux label (or '' for a
             reusable workflow `with:` input that falls back to a hosted label when empty).
-            A8_LAB_RUNNER_1A is the one second variable name, admitted in the plain
-            PR-only form alone; any other name that contains A8_LAB_RUNNER reads RED.
-            The two literal-label forms are the preferred ones. The variable is only
+            A8_LAB_RUNNER_1A is the one second variable name, admitted in the
+            literal-label form alone; any other name that contains A8_LAB_RUNNER reads
+            RED. The two literal-label forms are the preferred ones. The variable is only
             compared with a literal label and the same literal is what the expression
             emits, so the variable turns the route on or off and can never name
             another label. <lab label> is one label in LAB_ROUTE_LABELS (ci-vm), the
@@ -55,10 +53,17 @@ jobs:
             A missing term, another order, another attempt number or comparison, a
             second event clause, pull_request_target, two different labels, or a
             label outside the set reads RED.
-            The other two forms are the weaker ones and are kept only for a
-            transition: they carry no same-repository or first-attempt term, and in
-            the shorter plain form the variable's value is itself the runner label. A
-            follow-up change removes the shorter plain form once its callers have moved.
+            The allow-list form is the weaker one and is kept only for a transition:
+            it carries no same-repository or first-attempt term, and the variable's
+            value is itself the runner label, within the fixed list.
+            The short plain form
+                github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<fallback>'
+            is retired and reads RED on either variable name: there the variable's
+            value was itself the runner label, so one variable write could name any
+            runner.
+            GitHub compares text without letter case, so in the literal-label form a
+            variable value that differs from the label only in case also selects the
+            route. The label emitted is still the literal.
             A limit of R1: it finds a route by the variable's name. A runs-on that
             emits a lab label and names no admitted variable (a bare label, or the
             literal-label form with its variable term removed) is not an R1 RED. It
@@ -212,7 +217,8 @@ jobs:
           # Constructed without a literal dollar-double-brace sequence so this script can
           # be embedded verbatim in a workflow run: heredoc with zero GHA expression parsing.
           _OPEN = "$" + "{{"
-          PR_FORM_RE = re.compile(
+          # The short plain form, retired: the variable's value was itself the runner label.
+          SHORT_FORM_RE = re.compile(
               r"\A"
               + re.escape(_OPEN)
               + r" github\.event_name == 'pull_request' && vars\.A8_LAB_RUNNER(?:_1A)? \|\| '([^'\s]*)' \}\}\Z"
@@ -232,9 +238,6 @@ jobs:
           )
           RETIRED_FORM_RE = re.compile(
               r"\A" + re.escape(_OPEN) + r" vars\.A8_LAB_RUNNER \|\| '([^'\s]*)' \}\}\Z"
-          )
-          PR_FORM_TEXT = (
-              _OPEN + " github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<hosted label>' }}"
           )
           LITERAL_FORM_TEXT = (
               _OPEN
@@ -466,14 +469,16 @@ jobs:
                   return False, "not a string"
               fallback = None
               literal = LITERAL_FORM_RE.match(value)
-              match = PR_FORM_RE.match(value)
               if literal:
                   fault = _literal_form_fault(literal.group(1), literal.group(2))
                   if fault:
                       return False, fault
                   fallback = literal.group(3)
-              elif match:
-                  fallback = match.group(1)
+              elif SHORT_FORM_RE.match(value):
+                  return False, (
+                      "the short plain form is retired: the variable's value was itself the runner label; "
+                      f"use {LITERAL_FORM_TEXT}"
+                  )
               else:
                   allow = ALLOW_FORM_RE.match(value)
                   fault = _allow_list_fault(allow.group(1)) if allow else None
@@ -486,7 +491,7 @@ jobs:
                   return False, f"unknown fallback label {fallback!r}"
               if RETIRED_FORM_RE.match(value):
                   return False, "retired plain form sends non-PR events to the lab"
-              return False, f"must be {LITERAL_FORM_TEXT} (preferred), {PR_FORM_TEXT} or {ALLOW_FORM_TEXT}"
+              return False, f"must be {LITERAL_FORM_TEXT} (preferred) or {ALLOW_FORM_TEXT}"
 
 
           def _scan_mapping_for_deploy_role(mapping: object, hits: set[str]) -> None:
