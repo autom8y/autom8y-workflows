@@ -44,6 +44,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   YAML does not read as text exits 2. Control characters in file text are escaped in output.
 
 ### Changed
+- **BREAKING for callers that pin a new commit: lab-runner lint R1 admits the door form's
+  two texts and reads `A8_LAB_DOOR` and `A8_LAB_ALIVE` as route names.** This turns some
+  inputs that read GREEN before to RED: any value naming `A8_LAB_DOOR` or `A8_LAB_ALIVE` that
+  is not an admitted text, and any other mention of either name in a workflow.
+  `scripts/lab_runner_form_lint.py` (and its copy in `security-lab-runner-lint.yml`) now
+  admits three families: today's forms, unchanged; the door form's pull-request-only cut, in
+  any workflow,
+  `vars.A8_LAB_DOOR == '<lab label>' && vars.A8_LAB_ALIVE == 'yes' && github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && '<lab label>' || '<hosted label>'`;
+  and the door form's full text, only in a workflow file named in the script's
+  `--door-full-form-files` option,
+  `vars.A8_LAB_DOOR == '<lab label>' && vars.A8_LAB_ALIVE == 'yes' && github.run_attempt == 1 && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && '<lab label>' || '<hosted label>'`.
+  The door is compared with a label from the fixed set and the same literal is emitted; the
+  alive word is the literal `yes`. The cut reaches the lab only on a `pull_request` from
+  this repository; the full text on exactly those five events, in that order. A re-run, a
+  fork's pull request and every other event take the hosted label. Any other shape reads
+  `RED R1`.
+  The option takes workflow file names separated by spaces or newlines, each a bare name
+  under `.github/workflows`, matched whole and by letter case. With none, only the cut is
+  admitted, and the full text reads `RED R1 FORM`, naming the cut. A malformed or repeated
+  name, or the option given more than once, exits 2; a named file that does not exist reads
+  `RED R1 NAMED-STALE`. `security-lab-runner-lint.yml` passes no list today, so through it
+  the full text is admitted nowhere and only the cut is. A later change, with its own
+  review, will wire the option to a caller input. Once it is wired, a file is to be named
+  only if it feeds no required check and no deploy, and the pull request that names it is
+  to show that read; the caller's file would sit in the same pull request, so the list
+  would be a signal for its reviewer, not a control.
+  A value, a strategy or any other place in a workflow that names `A8_LAB_DOOR` or
+  `A8_LAB_ALIVE` (in any letter case) is now judged by R1 as one naming `A8_LAB_RUNNER` is,
+  so one without the other, any other name that contains either, and an indirect reference
+  read `RED R1`; before, R1 did not read them. Refusals name the route name found. A job on
+  either text is a lab-routed, owned job: R4 applies as to today's forms, and R5 reads a door
+  name in any `with:` value of a pinned shared caller as a runner hint, as it reads today's
+  variable name. So R5 refuses sign-in rights on either text in any slot unless the job has
+  a matching row in `.github/owned-runner-admitted.yml`, exactly as for today's forms; a
+  `with:` value passed to a local callee is classed by the callee's jobs, as today. R3 counts
+  the cut as pull-request-only and the full text as not, so a job on the full text holding
+  id-token write in a workflow with any other trigger reads `RED R3 KEYED-NONPR`. As for
+  today's forms, R3 reads only the job's own and its workflow's permissions: an id-token that
+  a called workflow's job inherits from a local caller is not read by R3 (R5 reads it).
+  Today's forms and their refusals are unchanged.
 - **BREAKING for callers that pin a new commit: lab-runner lint R1 retires the short plain
   form.** `scripts/lab_runner_form_lint.py`
   (and its copy in `security-lab-runner-lint.yml`) no longer accepts

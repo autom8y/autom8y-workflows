@@ -1572,3 +1572,912 @@ class TestR1LiteralLabelForm:
         body = _wf({"j": _job(runs_on)}, on=["pull_request"], permissions={"contents": "read"})
         rc, out = _run_lint(tmp_path, {"gates.yml": body})
         assert rc == 1 and "RED R1 FORM" in out and "LAB-LABEL" not in out, out
+
+
+# The door form's full text, copied whole from the design paper's section 9.1 code block.
+DOOR_FORM = (
+    "${{ vars.A8_LAB_DOOR == 'ci-vm' && vars.A8_LAB_ALIVE == 'yes' && github.run_attempt == 1 && "
+    "(github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' "
+    "|| github.event_name == 'merge_group' || (github.event_name == 'pull_request' && "
+    "github.event.pull_request.head.repo.full_name == github.repository)) && 'ci-vm' || 'ubuntu-latest' }}"
+)
+DOOR_FORM_SLIM = DOOR_FORM.replace("'ubuntu-latest'", "'ubuntu-slim'")
+DOOR_FORM_EMPTY = DOOR_FORM.replace("'ubuntu-latest'", "''")
+# Its pull-request-only cut, copied whole from the addendum's section A code block.
+DOOR_CUT = (
+    "${{ vars.A8_LAB_DOOR == 'ci-vm' && vars.A8_LAB_ALIVE == 'yes' && github.run_attempt == 1 && "
+    "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository "
+    "&& 'ci-vm' || 'ubuntu-latest' }}"
+)
+DOOR_CUT_SLIM = DOOR_CUT.replace("'ubuntu-latest'", "'ubuntu-slim'")
+DOOR_CUT_EMPTY = DOOR_CUT.replace("'ubuntu-latest'", "''")
+DOOR = "vars.A8_LAB_DOOR == 'ci-vm'"
+ALIVE = "vars.A8_LAB_ALIVE == 'yes'"
+PR_CLAUSE = "(github.event_name == 'pull_request' && " + SAME_REPO + ")"
+DOOR_GROUP = (
+    "(github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' "
+    "|| github.event_name == 'merge_group' || " + PR_CLAUSE + ")"
+)
+CUT_GROUP = EVENT + " && " + SAME_REPO
+NAMED = "gates.yml"
+NOT_NAMED = (
+    "this file is not named for the door form's full text (--door-full-form-files); "
+    "the door text admitted here is the cut, "
+)
+
+
+def _door(body: str) -> str:
+    return "${{ " + body + " && 'ci-vm' || 'ubuntu-latest' }}"
+
+
+def _d(old: str, new: str) -> str:
+    """The full text with one text replaced; the text must be in it."""
+    assert old in DOOR_FORM, old
+    return DOOR_FORM.replace(old, new)
+
+
+def _c(old: str, new: str) -> str:
+    """The cut with one text replaced; the text must be in it."""
+    assert old in DOOR_CUT, old
+    return DOOR_CUT.replace(old, new)
+
+
+def _door_lint(tmp_path: Path, files: dict[str, str], door_files: str = "", rows: object = None) -> tuple[int, str]:
+    root = _write_repo(tmp_path, files)
+    if rows is not None:
+        (root / ADMIT_REL).write_text(yaml.safe_dump({"admitted": rows}), encoding="utf-8")
+    buf = io.StringIO()
+    rc = lint.run(root, report=True, out=buf, door_files=door_files)
+    return rc, buf.getvalue()
+
+
+def _gates(runs_on: object, on: object = "pull_request", **job: object) -> dict[str, str]:
+    return {NAMED: _wf({"j": _job(runs_on, **job)}, on=on, permissions={"contents": "read"})}
+
+
+# Every near-miss of the full text. Each is read in a file named for the full text,
+# so the refusal comes from its shape and not from the file being unnamed.
+FULL_NEAR_MISSES = [
+    # a missing term
+    pytest.param(_d(DOOR + " && ", ""), id="alive-without-door"),
+    pytest.param(_d(ALIVE + " && ", ""), id="door-without-alive"),
+    pytest.param(_d(ATTEMPT + " && ", ""), id="no-first-attempt-term"),
+    pytest.param(_door(f"{DOOR} && {ALIVE} && {ATTEMPT}"), id="no-event-group"),
+    pytest.param(_d(" || " + PR_CLAUSE, ""), id="no-pull-request-clause"),
+    # another order
+    pytest.param(_d(DOOR + " && " + ALIVE, ALIVE + " && " + DOOR), id="alive-before-door"),
+    pytest.param(_d(ALIVE + " && " + ATTEMPT, ATTEMPT + " && " + ALIVE), id="attempt-before-alive"),
+    pytest.param(_door(f"{DOOR} && {ALIVE} && {DOOR_GROUP} && {ATTEMPT}"), id="events-before-attempt"),
+    pytest.param(_door(f"{DOOR_GROUP} && {DOOR} && {ALIVE} && {ATTEMPT}"), id="events-first"),
+    pytest.param(
+        _d("'push' || github.event_name == 'schedule'", "'schedule' || github.event_name == 'push'"),
+        id="events-reordered",
+    ),
+    pytest.param(
+        _d("(github.event_name == 'push' || ", "(" + PR_CLAUSE + " || github.event_name == 'push' || ").replace(
+            " || " + PR_CLAUSE + ")", ")"
+        ),
+        id="pull-request-clause-first",
+    ),
+    pytest.param(_d(EVENT + " && " + SAME_REPO, SAME_REPO + " && " + EVENT), id="same-repository-before-event"),
+    # another attempt number or comparison
+    pytest.param(_d("run_attempt == 1", "run_attempt == 2"), id="second-attempt"),
+    pytest.param(_d("run_attempt == 1", "run_attempt != 1"), id="not-first-attempt"),
+    pytest.param(_d("run_attempt == 1", "run_attempt >= 1"), id="any-attempt"),
+    pytest.param(_d("run_attempt == 1", "run_attempt == '1'"), id="quoted-attempt"),
+    pytest.param(_d("run_attempt == 1", "run_attempt == 10"), id="attempt-ten"),
+    # another alive value or comparison
+    pytest.param(_d("== 'yes'", "== 'no'"), id="alive-no"),
+    pytest.param(_d("== 'yes'", "== 'Yes'"), id="alive-in-capitals"),
+    pytest.param(_d("== 'yes'", "== true"), id="alive-unquoted-true"),
+    pytest.param(_d("== 'yes'", "== 'ci-vm'"), id="alive-compared-with-the-label"),
+    pytest.param(_d("A8_LAB_ALIVE ==", "A8_LAB_ALIVE !="), id="alive-not-equal"),
+    pytest.param(_d(ALIVE, "vars.A8_LAB_ALIVE"), id="alive-not-compared"),
+    # the door term's comparison
+    pytest.param(_d("A8_LAB_DOOR ==", "A8_LAB_DOOR !="), id="door-not-equal"),
+    pytest.param(_d(DOOR, "'ci-vm' == vars.A8_LAB_DOOR"), id="door-comparison-reversed"),
+    pytest.param(_d(DOOR, "vars.A8_LAB_DOOR"), id="door-not-compared"),
+    pytest.param(_d(DOOR, "contains(vars.A8_LAB_DOOR, 'ci-vm')"), id="door-contains"),
+    # a sixth event, a missing one, another event
+    pytest.param(_d(" || " + PR_CLAUSE, " || github.event_name == 'release' || " + PR_CLAUSE), id="sixth-event"),
+    pytest.param(
+        _d(" || " + PR_CLAUSE, " || github.event_name == 'pull_request_target' || " + PR_CLAUSE),
+        id="pull-request-target-as-a-sixth-event",
+    ),
+    pytest.param(_d("github.event_name == 'push' || ", ""), id="no-push"),
+    pytest.param(_d(" || github.event_name == 'schedule'", ""), id="no-schedule"),
+    pytest.param(_d(" || github.event_name == 'workflow_dispatch'", ""), id="no-workflow-dispatch"),
+    pytest.param(_d(" || github.event_name == 'merge_group'", ""), id="no-merge-group"),
+    pytest.param(_d("'pull_request' &&", "'pull_request_target' &&"), id="pull-request-target-clause"),
+    pytest.param(_d("'pull_request' &&", "'pull_request_review' &&"), id="pull-request-review-clause"),
+    pytest.param(_d("'schedule'", "'workflow_run'"), id="workflow-run-for-schedule"),
+    pytest.param(_d("'merge_group'", "'issue_comment'"), id="issue-comment-for-merge-group"),
+    pytest.param(_d("'push'", "'PUSH'"), id="event-in-capitals"),
+    # the same-repository term
+    pytest.param(_d(PR_CLAUSE, "github.event_name == 'pull_request'"), id="no-same-repository-term"),
+    pytest.param(
+        _d(" || " + PR_CLAUSE + ")", " || github.event_name == 'pull_request') && " + SAME_REPO),
+        id="same-repository-term-outside-the-clause",
+    ),
+    pytest.param(_d(" && 'ci-vm' ||", " && " + SAME_REPO + " && 'ci-vm' ||"), id="a-second-same-repository-term"),
+    pytest.param(_d("full_name == github", "full_name != github"), id="not-same-repository"),
+    pytest.param(_d("head.repo", "base.repo"), id="base-repository"),
+    pytest.param(_d("== github.repository", "== github.repository_owner"), id="owner-only"),
+    pytest.param(_d("== github.repository", "== 'owner/repo'"), id="literal-repository"),
+    # other spacing or brackets
+    pytest.param(_d(PR_CLAUSE, PR_CLAUSE[1:-1]), id="clause-without-brackets"),
+    pytest.param(_door(f"{DOOR} && {ALIVE} && {ATTEMPT} && {DOOR_GROUP[1:-1]}"), id="group-without-brackets"),
+    pytest.param(_d(DOOR, "(" + DOOR + ")"), id="door-term-in-brackets"),
+    pytest.param(_door(f"({DOOR} && {ALIVE} && {ATTEMPT} && {DOOR_GROUP})"), id="condition-in-brackets"),
+    pytest.param(_d(" && " + ALIVE, "  && " + ALIVE), id="double-space"),
+    pytest.param(_d(SAME_REPO, SAME_REPO.replace(" == ", " ==  ")), id="double-space-in-the-clause"),
+    pytest.param(_d("A8_LAB_DOOR == ", "A8_LAB_DOOR=="), id="no-spaces-around-the-comparison"),
+    pytest.param(DOOR_FORM + " ", id="trailing-space"),
+    pytest.param(" " + DOOR_FORM, id="leading-space"),
+    pytest.param(DOOR_FORM + " && true", id="text-after-the-closing-braces"),
+    pytest.param("${{ true }}" + DOOR_FORM, id="a-second-expression-joined-before"),
+    pytest.param(_d(ATTEMPT + " && ", ATTEMPT + " && true && "), id="an-extra-term"),
+    # labels and fallback
+    pytest.param(_d("&& 'ci-vm' ||", "&& 'a8-lab' ||"), id="emits-another-label"),
+    pytest.param(_d(DOOR, "vars.A8_LAB_DOOR == 'a8-lab'"), id="compares-another-label"),
+    pytest.param(_d("'ci-vm'", "'a8-lab'"), id="label-outside-the-set"),
+    pytest.param(_d("'ci-vm'", "'CI-VM'"), id="label-in-capitals"),
+    pytest.param(_d("&& 'ci-vm' ||", "&& vars.A8_LAB_DOOR ||"), id="emits-the-variable"),
+    pytest.param(_d("'ubuntu-latest'", "'self-hosted'"), id="unknown-fallback"),
+    pytest.param(_d("'ubuntu-latest'", "'ci-vm'"), id="lab-label-as-the-fallback"),
+    pytest.param(DOOR_FORM_EMPTY, id="empty-fallback-on-a-runs-on"),
+    pytest.param(_d(" || 'ubuntu-latest'", ""), id="no-fallback"),
+    pytest.param(_d(" || 'ubuntu-latest'", " || 'ubuntu-latest' || 'ci-vm'"), id="a-second-fallback"),
+    # names
+    pytest.param(_d("vars.A8_LAB_DOOR", "vars.a8_lab_door"), id="door-name-in-lower-case"),
+    pytest.param(_d("vars.A8_LAB_ALIVE", "vars.a8_lab_alive"), id="alive-name-in-lower-case"),
+    pytest.param(_d("vars.", "VARS."), id="upper-vars"),
+    pytest.param(_d("vars.A8_LAB_DOOR", "vars.A8_LAB_RUNNER"), id="runner-name-for-the-door"),
+    pytest.param(_d("vars.A8_LAB_ALIVE", "vars.A8_LAB_RUNNER"), id="runner-name-for-alive"),
+    pytest.param(_d(DOOR + " && ", DOOR + " && vars.A8_LAB_RUNNER == 'ci-vm' && "), id="runner-term-added"),
+    pytest.param(_d("A8_LAB_DOOR ", "A8_LAB_DOOR_2 "), id="door-look-alike"),
+    pytest.param(_d("vars.A8_LAB_ALIVE", "vars.MY_A8_LAB_ALIVE"), id="alive-look-alike"),
+]
+
+# Every near-miss of the cut. Each is read in a named file too, so one that turned into
+# the full text would read GREEN and fail here.
+CUT_NEAR_MISSES = [
+    # a missing term
+    pytest.param(_c(DOOR + " && ", ""), id="alive-without-door"),
+    pytest.param(_c(ALIVE + " && ", ""), id="door-without-alive"),
+    pytest.param(_c(ATTEMPT + " && ", ""), id="no-first-attempt-term"),
+    pytest.param(_c(EVENT + " && ", ""), id="no-event-term"),
+    pytest.param(_c(" && " + SAME_REPO, ""), id="no-same-repository-term"),
+    pytest.param(_door(f"{DOOR} && {ALIVE} && {ATTEMPT}"), id="no-event-clause"),
+    # another order
+    pytest.param(_c(DOOR + " && " + ALIVE, ALIVE + " && " + DOOR), id="alive-before-door"),
+    pytest.param(_c(ALIVE + " && " + ATTEMPT, ATTEMPT + " && " + ALIVE), id="attempt-before-alive"),
+    pytest.param(_c(ATTEMPT + " && " + EVENT, EVENT + " && " + ATTEMPT), id="event-before-attempt"),
+    pytest.param(_c(EVENT + " && " + SAME_REPO, SAME_REPO + " && " + EVENT), id="same-repository-before-event"),
+    pytest.param(_door(f"{CUT_GROUP} && {DOOR} && {ALIVE} && {ATTEMPT}"), id="clause-first"),
+    pytest.param(_door(f"{ALIVE} && {ATTEMPT} && {CUT_GROUP} && {DOOR}"), id="door-term-last"),
+    # another attempt number or comparison
+    pytest.param(_c("run_attempt == 1", "run_attempt == 2"), id="second-attempt"),
+    pytest.param(_c("run_attempt == 1", "run_attempt != 1"), id="not-first-attempt"),
+    pytest.param(_c("run_attempt == 1", "run_attempt >= 1"), id="any-attempt"),
+    pytest.param(_c("run_attempt == 1", "run_attempt == '1'"), id="quoted-attempt"),
+    pytest.param(_c("run_attempt == 1", "run_attempt == 10"), id="attempt-ten"),
+    # another alive value or comparison
+    pytest.param(_c("== 'yes'", "== 'no'"), id="alive-no"),
+    pytest.param(_c("== 'yes'", "== 'Yes'"), id="alive-in-capitals"),
+    pytest.param(_c("== 'yes'", "== true"), id="alive-unquoted-true"),
+    pytest.param(_c("== 'yes'", "== 'ci-vm'"), id="alive-compared-with-the-label"),
+    pytest.param(_c("A8_LAB_ALIVE ==", "A8_LAB_ALIVE !="), id="alive-not-equal"),
+    pytest.param(_c(ALIVE, "vars.A8_LAB_ALIVE"), id="alive-not-compared"),
+    # the door term's comparison
+    pytest.param(_c("A8_LAB_DOOR ==", "A8_LAB_DOOR !="), id="door-not-equal"),
+    pytest.param(_c(DOOR, "'ci-vm' == vars.A8_LAB_DOOR"), id="door-comparison-reversed"),
+    pytest.param(_c(DOOR, "vars.A8_LAB_DOOR"), id="door-not-compared"),
+    pytest.param(_c(DOOR, "contains(vars.A8_LAB_DOOR, 'ci-vm')"), id="door-contains"),
+    # another single event in place of pull_request, or a second event clause
+    pytest.param(_c("'pull_request' &&", "'pull_request_target' &&"), id="pull-request-target"),
+    pytest.param(_c("'pull_request' &&", "'push' &&"), id="push"),
+    pytest.param(_c("'pull_request' &&", "'schedule' &&"), id="schedule"),
+    pytest.param(_c("'pull_request' &&", "'workflow_dispatch' &&"), id="workflow-dispatch"),
+    pytest.param(_c("'pull_request' &&", "'merge_group' &&"), id="merge-group"),
+    pytest.param(_c("'pull_request' &&", "'pull_request_review' &&"), id="pull-request-review"),
+    pytest.param(_c("'pull_request' &&", "'PULL_REQUEST' &&"), id="event-in-capitals"),
+    pytest.param(_c(EVENT, "github.event_name != 'pull_request'"), id="event-not-equal"),
+    pytest.param(
+        _c(CUT_GROUP, "(" + CUT_GROUP + " || github.event_name == 'push')"), id="a-second-event-clause"
+    ),
+    pytest.param(
+        _c(CUT_GROUP, "(github.event_name == 'push' || " + PR_CLAUSE + ")"), id="the-full-texts-group-cut-to-two"
+    ),
+    # the same-repository term
+    pytest.param(_c("full_name == github", "full_name != github"), id="not-same-repository"),
+    pytest.param(_c("head.repo", "base.repo"), id="base-repository"),
+    pytest.param(_c("== github.repository", "== github.repository_owner"), id="owner-only"),
+    pytest.param(_c("== github.repository", "== 'owner/repo'"), id="literal-repository"),
+    pytest.param(_c(" && 'ci-vm' ||", " && " + SAME_REPO + " && 'ci-vm' ||"), id="a-second-same-repository-term"),
+    # other spacing or brackets
+    pytest.param(_c(CUT_GROUP, "(" + CUT_GROUP + ")"), id="clause-in-brackets"),
+    pytest.param(_c(CUT_GROUP, "((" + CUT_GROUP + "))"), id="clause-in-double-brackets"),
+    pytest.param(_c(DOOR, "(" + DOOR + ")"), id="door-term-in-brackets"),
+    pytest.param(_door(f"({DOOR} && {ALIVE} && {ATTEMPT} && {CUT_GROUP})"), id="condition-in-brackets"),
+    pytest.param(_c(" && " + ALIVE, "  && " + ALIVE), id="double-space"),
+    pytest.param(_c(SAME_REPO, SAME_REPO.replace(" == ", " ==  ")), id="double-space-in-the-clause"),
+    pytest.param(_c("A8_LAB_DOOR == ", "A8_LAB_DOOR=="), id="no-spaces-around-the-comparison"),
+    pytest.param(_c("${{ ", "${{"), id="no-space-after-the-opening-braces"),
+    pytest.param(DOOR_CUT + " ", id="trailing-space"),
+    pytest.param(" " + DOOR_CUT, id="leading-space"),
+    pytest.param(DOOR_CUT + " && true", id="text-after-the-closing-braces"),
+    pytest.param("${{ true }}" + DOOR_CUT, id="a-second-expression-joined-before"),
+    pytest.param(_c(ATTEMPT + " && ", ATTEMPT + " && true && "), id="an-extra-term"),
+    pytest.param(_c(" && 'ci-vm' ||", " || 'ci-vm' ||"), id="or-before-the-label"),
+    # labels and fallback
+    pytest.param(_c("&& 'ci-vm' ||", "&& 'a8-lab' ||"), id="emits-another-label"),
+    pytest.param(_c(DOOR, "vars.A8_LAB_DOOR == 'a8-lab'"), id="compares-another-label"),
+    pytest.param(_c("'ci-vm'", "'a8-lab'"), id="label-outside-the-set"),
+    pytest.param(_c("'ci-vm'", "'CI-VM'"), id="label-in-capitals"),
+    pytest.param(_c("'ci-vm'", "''"), id="empty-label"),
+    pytest.param(_c("&& 'ci-vm' ||", "&& vars.A8_LAB_DOOR ||"), id="emits-the-variable"),
+    pytest.param(_c("'ubuntu-latest'", "'self-hosted'"), id="unknown-fallback"),
+    pytest.param(_c("'ubuntu-latest'", "'ci-vm'"), id="lab-label-as-the-fallback"),
+    pytest.param(_c("'ubuntu-latest'", "'Ubuntu-latest'"), id="fallback-in-capitals"),
+    pytest.param(_c("'ubuntu-latest'", "vars.HOSTED"), id="fallback-a-variable"),
+    pytest.param(DOOR_CUT_EMPTY, id="empty-fallback-on-a-runs-on"),
+    pytest.param(_c(" || 'ubuntu-latest'", ""), id="no-fallback"),
+    pytest.param(_c(" || 'ubuntu-latest'", " || 'ubuntu-latest' || 'ci-vm'"), id="a-second-fallback"),
+    # names
+    pytest.param(_c("vars.A8_LAB_DOOR", "vars.a8_lab_door"), id="door-name-in-lower-case"),
+    pytest.param(_c("vars.A8_LAB_ALIVE", "vars.a8_lab_alive"), id="alive-name-in-lower-case"),
+    pytest.param(_c("vars.", "VARS."), id="upper-vars"),
+    pytest.param(_c("vars.A8_LAB_DOOR", "vars.A8_LAB_RUNNER"), id="runner-name-for-the-door"),
+    pytest.param(_c("vars.A8_LAB_ALIVE", "vars.A8_LAB_RUNNER"), id="runner-name-for-alive"),
+    pytest.param(_c("vars.A8_LAB_DOOR", "vars.A8_LAB_RUNNER_1A"), id="second-runner-name-for-the-door"),
+    pytest.param(_c(DOOR + " && ", DOOR + " && vars.A8_LAB_RUNNER == 'ci-vm' && "), id="runner-term-added"),
+    pytest.param(_c("A8_LAB_DOOR ", "A8_LAB_DOOR_2 "), id="door-look-alike"),
+    pytest.param(_c("vars.A8_LAB_ALIVE", "vars.MY_A8_LAB_ALIVE"), id="alive-look-alike"),
+    pytest.param(_c("vars.A8_LAB_DOOR", "vars['A8_LAB_DOOR']"), id="index-syntax-door"),
+    pytest.param(_c("vars.A8_LAB_DOOR", "env.A8_LAB_DOOR"), id="env-door"),
+    pytest.param(_c("vars.A8_LAB_ALIVE", "secrets.A8_LAB_ALIVE"), id="secrets-alive"),
+    pytest.param(_c("vars.A8_LAB_DOOR", "inputs.A8_LAB_DOOR"), id="inputs-door"),
+]
+
+# A door or alive term mixed into today's forms.
+MIXED_INTO_TODAYS_FORMS = [
+    pytest.param(LIT_FORM.replace("${{ ", "${{ " + DOOR + " && "), id="door-term-on-the-literal-form"),
+    pytest.param(LIT_FORM.replace("== 'ci-vm' && ", "== 'ci-vm' && " + ALIVE + " && "), id="alive-term-on-the-literal-form"),
+    pytest.param(LIT_FORM.replace("vars.A8_LAB_RUNNER", "vars.A8_LAB_DOOR"), id="door-name-in-the-literal-form"),
+    pytest.param(LIT_FORM_1A.replace("${{ ", "${{ " + ALIVE + " && "), id="alive-term-on-the-second-name-form"),
+    pytest.param(ALLOW_772.replace("${{ ", "${{ " + ALIVE + " && "), id="alive-term-on-the-allow-list-form"),
+    pytest.param(SHORT_FORM.replace("vars.A8_LAB_RUNNER", "vars.A8_LAB_DOOR"), id="door-name-in-the-short-form"),
+    pytest.param(PLAIN_FORM.replace("A8_LAB_RUNNER", "A8_LAB_ALIVE"), id="alive-name-in-the-plain-form"),
+    pytest.param(
+        LIT_FORM.replace("vars.A8_LAB_RUNNER == 'ci-vm'", DOOR + " && " + ALIVE + " && vars.A8_LAB_RUNNER == 'ci-vm'"),
+        id="door-and-alive-terms-before-the-runner-term",
+    ),
+]
+
+
+class TestR1DoorForm:
+    """Two door texts: the cut in any workflow, the full text only in a file --door-full-form-files names.
+    A8_LAB_DOOR and A8_LAB_ALIVE are route names."""
+
+    def test_the_fixtures_are_the_papers_texts_and_the_lints_printed_forms(self) -> None:
+        assert DOOR_FORM == _door(f"{DOOR} && {ALIVE} && {ATTEMPT} && {DOOR_GROUP}")
+        assert DOOR_CUT == _door(f"{DOOR} && {ALIVE} && {ATTEMPT} && {CUT_GROUP}")
+        # The addendum's cut is the full text with its event group reduced, and nothing else.
+        assert DOOR_CUT == DOOR_FORM.replace(DOOR_GROUP, CUT_GROUP)
+        for text, form in ((lint.DOOR_FORM_TEXT, DOOR_FORM), (lint.DOOR_CUT_TEXT, DOOR_CUT)):
+            filled = text.replace("<lab label>", "ci-vm").replace("<hosted label>", "ubuntu-latest")
+            assert filled == form
+        assert lint._valid_pr_form(DOOR_CUT, allow_empty_fallback=False) == (True, "ubuntu-latest")
+        assert lint._valid_pr_form(DOOR_FORM, allow_empty_fallback=False, full_door=True) == (True, "ubuntu-latest")
+
+    def test_the_door_forms_are_one_table_of_two_entries(self) -> None:
+        """One more exact text is one more entry: (event group, pull-request-only)."""
+        assert [pr_only for _, pr_only in lint.DOOR_EVENT_GROUPS] == [False, True]
+        assert len(lint.DOOR_FORMS) == len(lint.DOOR_TEXTS) == 2
+
+    @pytest.mark.parametrize("door_files", ["", NAMED])
+    @pytest.mark.parametrize("runs_on", [pytest.param(DOOR_CUT, id="latest"), pytest.param(DOOR_CUT_SLIM, id="slim")])
+    def test_door_form_pull_request_only_cut_is_green_in_any_workflow(
+        self, tmp_path: Path, runs_on: str, door_files: str
+    ) -> None:
+        """The flipped test of the first build: the cut is admitted, named file or not."""
+        rc, out = _door_lint(tmp_path, _gates(runs_on, on=["pull_request", "push"]), door_files)
+        assert rc == 0, out
+        assert "1 lab-runner job(s), 0 id-token:write lab-runner job(s), 1 job(s) not provably hosted" in out
+        assert "lab-runner-form-lint: GREEN (moved jobs 1, keyed moved jobs 0, owned jobs 1," in out
+        assert "LAB-LABEL" not in out
+
+    @pytest.mark.parametrize(
+        "door_files", [NAMED, " gates.yml\n", "other.yml gates.yml", "other.yml\ngates.yml\n"]
+    )
+    @pytest.mark.parametrize("runs_on", [pytest.param(DOOR_FORM, id="latest"), pytest.param(DOOR_FORM_SLIM, id="slim")])
+    def test_the_full_text_is_green_in_a_named_file(self, tmp_path: Path, runs_on: str, door_files: str) -> None:
+        files = {**_gates(runs_on, on=["pull_request", "push"]), "other.yml": _wf({"o": _job("ubuntu-latest")})}
+        rc, out = _door_lint(tmp_path, files, door_files)
+        assert rc == 0, out
+        assert "lab-runner-form-lint: GREEN (moved jobs 1, keyed moved jobs 0, owned jobs 1," in out
+        assert "LAB-LABEL" not in out
+
+    @pytest.mark.parametrize("door_files", [pytest.param("", id="empty-list"), pytest.param("other.yml", id="another-file-named")])
+    def test_the_full_text_is_red_in_a_file_not_named(self, tmp_path: Path, door_files: str) -> None:
+        files = {**_gates(DOOR_FORM), "other.yml": _wf({"o": _job("ubuntu-latest")})}
+        rc, out = _door_lint(tmp_path, files, door_files)
+        assert rc == 1, out
+        assert "RED R1 FORM gates.yml:j: " + NOT_NAMED + lint.DOOR_CUT_TEXT in out, out
+        assert "RED (1 R1, 0 R3, 0 R4, 0 R5;" in out
+
+    def test_the_full_text_is_red_when_the_list_is_absent(self, tmp_path: Path) -> None:
+        rc, out = _run_lint(tmp_path, _gates(DOOR_FORM))
+        assert rc == 1, out
+        assert "RED R1 FORM gates.yml:j: " + NOT_NAMED in out
+
+    def test_the_option_absent_reads_as_empty(self, tmp_path: Path) -> None:
+        """Through main(): absent and empty are closed, a named file opens, a path is a harness error.
+        (main() prints to the stdout bound at import; the texts are asserted through run() elsewhere.)"""
+        root = _write_repo(tmp_path, _gates(DOOR_FORM))
+        assert lint.main(["--root", str(root)]) == 1
+        assert lint.main(["--root", str(root), "--door-full-form-files", ""]) == 1
+        assert lint.main(["--root", str(root), "--door-full-form-files", NAMED]) == 0
+        assert lint.main(["--root", str(root), "--door-full-form-files", "sub/gates.yml"]) == 2
+        buf = io.StringIO()
+        assert lint.run(root, out=buf, door_files="sub/gates.yml") == 2
+        assert buf.getvalue() == "HARNESS: --door-full-form-files: 'sub/gates.yml' is not a bare workflow file name\n"
+
+    @pytest.mark.parametrize(
+        "door_files",
+        [
+            pytest.param("Gates.yml", id="other-letter-case"),
+            pytest.param("gates.yaml", id="other-ending"),
+            pytest.param("gates", id="no-ending-is-malformed"),
+        ],
+    )
+    def test_names_are_matched_whole_and_by_letter_case(self, tmp_path: Path, door_files: str) -> None:
+        rc, out = _door_lint(tmp_path, _gates(DOOR_FORM), door_files)
+        assert rc in (1, 2), out
+        assert "GREEN" not in out
+        if rc == 1:
+            assert "RED R1 FORM gates.yml:j: " + NOT_NAMED in out
+            assert f"RED R1 NAMED-STALE {door_files}: " in out
+
+    def test_a_named_file_that_does_not_exist_reads_red_named_stale(self, tmp_path: Path) -> None:
+        """RED, as a stale admitted row is (R5 ADMIT-STALE), not a harness error."""
+        rc, out = _door_lint(tmp_path, _gates(DOOR_CUT), "missing.yml")
+        assert rc == 1, out
+        assert (
+            "RED R1 NAMED-STALE missing.yml: named for the door form's full text, but there is no such "
+            "workflow; remove the name" in out
+        )
+        assert "RED (1 R1, 0 R3, 0 R4, 0 R5;" in out
+        rc, out = _door_lint(tmp_path / "both", _gates(DOOR_FORM), "gates.yml missing.yml")
+        assert rc == 1 and out.count("RED R1") == 1 and "NAMED-STALE missing.yml" in out, out
+
+    @pytest.mark.parametrize(
+        "door_files",
+        [
+            pytest.param("./gates.yml", id="dot-slash"),
+            pytest.param(".github/workflows/gates.yml", id="a-path"),
+            pytest.param("../gates.yml", id="dot-dot-slash"),
+            pytest.param("a..yml", id="dot-dot-in-the-name"),
+            pytest.param("*.yml", id="glob"),
+            pytest.param("gates?.yml", id="glob-character"),
+            pytest.param("gates.yml,other.yml", id="comma-separated"),
+            pytest.param("gates.YML", id="ending-in-capitals"),
+            pytest.param("gates.txt", id="not-a-workflow-ending"),
+            pytest.param("gates.yml gates.yml", id="repeated"),
+            pytest.param("g\u00e4tes.yml", id="non-ascii"),
+            pytest.param("gates.yml\x00", id="nul"),
+            pytest.param("~/gates.yml", id="home"),
+            pytest.param("C:\\gates.yml", id="backslash"),
+        ],
+    )
+    def test_a_malformed_list_entry_is_a_harness_error(self, tmp_path: Path, door_files: str) -> None:
+        rc, out = _door_lint(tmp_path, _gates(DOOR_CUT), door_files)
+        assert rc == 2, out
+        assert out.startswith("HARNESS: --door-full-form-files: ") and out.count("\n") == 1, out
+
+    def test_an_empty_or_blank_list_names_nothing(self) -> None:
+        assert lint.parse_door_files("") == frozenset()
+        assert lint.parse_door_files(" \n\t ") == frozenset()
+        assert lint.parse_door_files("b.yaml\na.yml") == frozenset({"a.yml", "b.yaml"})
+
+    def test_door_texts_in_a_with_input_take_an_empty_fallback(self, tmp_path: Path) -> None:
+        assert lint._valid_pr_form(DOOR_CUT_EMPTY, allow_empty_fallback=True) == (True, "")
+        assert not lint._valid_pr_form(DOOR_CUT_EMPTY, allow_empty_fallback=False)[0]
+        assert lint._valid_pr_form(DOOR_FORM_EMPTY, allow_empty_fallback=True, full_door=True) == (True, "")
+        assert not lint._valid_pr_form(DOOR_FORM_EMPTY, allow_empty_fallback=True)[0]
+        for value, door_files, want in (
+            (DOOR_CUT_EMPTY, "", 0),
+            (DOOR_FORM_EMPTY, "sat.yml", 0),
+            (DOOR_FORM_EMPTY, "", 1),
+        ):
+            body = _wf(
+                {"scan": {"uses": SHARED_GITLEAKS, "with": {"runs_on": value}}},
+                on=["pull_request", "push"],
+                permissions={"contents": "read"},
+            )
+            rc, out = _door_lint(tmp_path / f"{want}{door_files}", {"sat.yml": body}, door_files)
+            assert rc == want, out
+            if want:
+                assert "RED R1 FORM sat.yml:scan with.runs_on: " + NOT_NAMED in out
+
+    @pytest.mark.parametrize("runs_on", FULL_NEAR_MISSES)
+    def test_any_other_shape_of_the_full_text_is_red(self, tmp_path: Path, runs_on: str) -> None:
+        assert runs_on not in (DOOR_FORM, DOOR_CUT)
+        rc, out = _door_lint(tmp_path, _gates(runs_on), NAMED)
+        assert rc == 1, out
+        assert "RED R1 FORM gates.yml:j:" in out
+        assert "LAB-LABEL" not in out
+
+    @pytest.mark.parametrize("runs_on", CUT_NEAR_MISSES)
+    def test_any_other_shape_of_the_cut_is_red(self, tmp_path: Path, runs_on: str) -> None:
+        assert runs_on not in (DOOR_FORM, DOOR_CUT)
+        rc, out = _door_lint(tmp_path, _gates(runs_on), NAMED)
+        assert rc == 1, out
+        assert "RED R1 FORM gates.yml:j:" in out
+        assert "LAB-LABEL" not in out
+
+    @pytest.mark.parametrize("runs_on", MIXED_INTO_TODAYS_FORMS)
+    def test_a_door_or_alive_term_mixed_into_todays_forms_is_red(self, tmp_path: Path, runs_on: str) -> None:
+        rc, out = _door_lint(tmp_path, _gates(runs_on), NAMED)
+        assert rc == 1, out
+        assert "RED R1 FORM gates.yml:j:" in out
+
+    @pytest.mark.parametrize(
+        ("value", "door_files"),
+        [
+            pytest.param(_c(ALIVE + " && ", ""), "", id="cut-door-without-alive"),
+            pytest.param(_c("'pull_request' &&", "'push' &&"), "", id="cut-push-for-pull-request"),
+            pytest.param(_c(CUT_GROUP, "(" + CUT_GROUP + ")"), "", id="cut-clause-in-brackets"),
+            pytest.param(_d(" || github.event_name == 'merge_group'", ""), "sat.yml", id="full-no-merge-group"),
+            pytest.param(_d("'ci-vm'", "'a8-lab'"), "sat.yml", id="full-label-outside-the-set"),
+        ],
+    )
+    def test_a_near_miss_in_a_with_input_is_red(self, tmp_path: Path, value: str, door_files: str) -> None:
+        body = _wf(
+            {"scan": {"uses": SHARED_GITLEAKS, "with": {"runs_on": value.replace("'ubuntu-latest'", "''")}}},
+            permissions={"contents": "read"},
+        )
+        rc, out = _door_lint(tmp_path, {"sat.yml": body}, door_files)
+        assert rc == 1, out
+        assert "RED R1 FORM sat.yml:scan with.runs_on:" in out
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param("${{ vars.A8_LAB_DOOR == 'ci-vm' && 'ci-vm' || 'ubuntu-latest' }}", id="door-alone"),
+            pytest.param("${{ vars.A8_LAB_ALIVE == 'yes' && 'ci-vm' || 'ubuntu-latest' }}", id="alive-alone"),
+            pytest.param("${{ vars.A8_LAB_DOOR }}", id="door-as-the-label"),
+            pytest.param("${{ vars.A8_LAB_ALIVE == 'yes' && 'ubuntu-latest' || 'ubuntu-slim' }}", id="alive-picks-hosted"),
+        ],
+    )
+    def test_door_without_alive_or_alive_without_door_is_red(self, tmp_path: Path, runs_on: str) -> None:
+        """Before these names were route names, the first two warned LAB-LABEL and stayed GREEN."""
+        rc, out = _door_lint(tmp_path, _gates(runs_on), NAMED)
+        assert rc == 1, out
+        assert (
+            "RED R1 FORM gates.yml:j: must be " + lint.DOOR_CUT_TEXT + ", or " + lint.DOOR_FORM_TEXT
+            + " in a file --door-full-form-files names" in out
+        )
+
+    def test_a_refusal_on_todays_names_is_unchanged(self) -> None:
+        ok, detail = lint._valid_pr_form(LIT_FORM.replace("run_attempt == 1", "run_attempt == 2"), allow_empty_fallback=False)
+        assert not ok and detail == f"must be {lint.LITERAL_FORM_TEXT} (preferred) or {lint.ALLOW_FORM_TEXT}"
+
+    @pytest.mark.parametrize("name", ["A8_LAB_DOOR_2", "MY_A8_LAB_ALIVE", "A8_LAB_DOORS", "X_A8_LAB_DOOR", "a8_lab_alive_x"])
+    def test_a_look_alike_route_name_is_red(self, tmp_path: Path, name: str) -> None:
+        runs_on = "${{ vars." + name + " == 'ci-vm' && 'ci-vm' || 'ubuntu-latest' }}"
+        rc, out = _door_lint(tmp_path, _gates(runs_on), NAMED)
+        assert rc == 1, out
+        assert "RED R1 FORM gates.yml:j:" in out
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "${{ vars.A8_LAB_DOOR }}",
+            "${{ vars.A8_LAB_DOOR_2 }}",
+            "${{ vars.MY_A8_LAB_ALIVE }}",
+            "${{ vars['A8_LAB_DOOR'] }}",
+            "${{ env.A8_LAB_DOOR }}",
+            "${{ secrets.A8_LAB_ALIVE }}",
+            "${{ inputs.A8_LAB_DOOR }}",
+            "${{ vars.a8_lab_door }}",
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("where", "marker"),
+        [
+            ("job-env", "RED R1 INDIRECT gates.yml:j.env: references {} outside runs-on/with"),
+            ("outputs", "RED R1 INDIRECT gates.yml:j.outputs: references {} outside runs-on/with"),
+            ("step-env", "RED R1 INDIRECT gates.yml:j.steps: references {} outside runs-on/with"),
+            ("job-if", "RED R1 INDIRECT gates.yml:j.if: references {} outside runs-on/with"),
+            ("workflow-env", "RED R1 INDIRECT gates.yml:env: references {} outside a job runs-on/with slot"),
+            ("strategy", "RED R1 STRATEGY gates.yml:j strategy: strategy must not reference {}"),
+        ],
+    )
+    def test_a_route_name_outside_runs_on_or_with_is_red_and_named(
+        self, tmp_path: Path, ref: str, where: str, marker: str
+    ) -> None:
+        def body(text: str) -> str:
+            job = _job("ubuntu-latest")
+            top: dict = {"permissions": {"contents": "read"}}
+            if where == "job-env":
+                job["env"] = {"R": text}
+            elif where == "outputs":
+                job["outputs"] = {"r": text}
+            elif where == "step-env":
+                job["steps"] = [{"run": "echo x", "env": {"R": text}}]
+            elif where == "job-if":
+                job["if"] = text[4:-3] + " == 'yes'"
+            elif where == "workflow-env":
+                top["env"] = {"R": text}
+            else:
+                job = _job("${{ matrix.r }}", strategy={"matrix": {"r": [text]}})
+            return _wf({"j": job}, **top)
+
+        control = ref.replace("A8_LAB_DOOR", "SOME_DOOR").replace("A8_LAB_ALIVE", "SOME_ALIVE")
+        control = control.replace("a8_lab_door", "some_door")
+        if "secrets." not in control:
+            rc, out = _door_lint(tmp_path / "control", {NAMED: body(control)})
+            assert rc == 0, out
+        rc, out = _door_lint(tmp_path / "named", {NAMED: body(ref)})
+        assert rc == 1, out
+        found = "A8_LAB_ALIVE" if "alive" in ref.lower() else "A8_LAB_DOOR"
+        assert marker.format(found) in out, out
+        assert "A8_LAB_RUNNER" not in out
+
+    @pytest.mark.parametrize(
+        ("value", "where", "line"),
+        [
+            pytest.param(
+                {"R": "${{ vars.A8_LAB_RUNNER }}-${{ vars.A8_LAB_DOOR }}"},
+                "env",
+                "RED R1 INDIRECT gates.yml:j.env: references A8_LAB_RUNNER outside runs-on/with",
+                id="indirect",
+            ),
+            pytest.param(
+                {"matrix": {"r": ["${{ vars.A8_LAB_ALIVE }}", "${{ vars.A8_LAB_RUNNER }}"]}},
+                "strategy",
+                "RED R1 STRATEGY gates.yml:j strategy: strategy must not reference A8_LAB_RUNNER",
+                id="strategy",
+            ),
+        ],
+    )
+    def test_a_value_naming_todays_name_and_a_door_name_keeps_todays_message(
+        self, tmp_path: Path, value: dict, where: str, line: str
+    ) -> None:
+        job = _job("ubuntu-latest", **{where: value})
+        rc, out = _door_lint(tmp_path, {NAMED: _wf({"j": job}, permissions={"contents": "read"})})
+        assert rc == 1 and line in out, out
+
+    def test_r4_and_the_r3_follow_on_name_the_door(self, tmp_path: Path) -> None:
+        rc, out = _door_lint(tmp_path / "r4", _gates(DOOR_CUT, environment="production"))
+        assert rc == 1 and "RED R4 KEYED-JOB gates.yml:j: references A8_LAB_DOOR while holding environment" in out, out
+        refused = _c("run_attempt == 1", "run_attempt == 2")
+        files = {NAMED: _wf({"j": _job(refused, permissions=OIDC)}, on=["pull_request", "push"])}
+        rc, out = _door_lint(tmp_path / "r3", files)
+        assert rc == 1, out
+        assert (
+            "RED R3 KEYED-NONPR gates.yml:j: holds id-token: write and runs on push; a keyed moved job keeps "
+            + lint.DOOR_CUT_TEXT in out
+        )
+
+    def test_the_r3_follow_on_for_todays_name_is_unchanged(self, tmp_path: Path) -> None:
+        files = {"k.yml": _wf({"j": _job(PLAIN_FORM, permissions=OIDC)}, on=["pull_request", "push"])}
+        rc, out = _door_lint(tmp_path, files)
+        assert rc == 1, out
+        assert (
+            "RED R3 KEYED-NONPR k.yml:j: holds id-token: write and runs on push; a keyed moved job keeps "
+            + lint.LITERAL_FORM_TEXT in out
+        )
+        assert "RED R4" not in out
+
+    @pytest.mark.parametrize(
+        "on",
+        [
+            pytest.param(["pull_request", "push"], id="push"),
+            pytest.param(["pull_request", "schedule"], id="schedule"),
+            pytest.param(["pull_request", "merge_group"], id="merge-group"),
+            pytest.param(["pull_request", "workflow_dispatch"], id="dispatch"),
+            pytest.param({"workflow_call": {}}, id="workflow-call"),
+            pytest.param("pull_request_target", id="pull-request-target"),
+        ],
+    )
+    def test_keyed_full_text_off_pull_request_reads_red_r3_and_r5(self, tmp_path: Path, on: object) -> None:
+        """The full text reaches the lab off pull_request by design, so it is not a PR-only form for R3."""
+        files = {NAMED: _wf({"j": _job(DOOR_FORM, permissions=OIDC)}, on=on)}
+        rc, out = _door_lint(tmp_path, files, NAMED)
+        assert rc == 1, out
+        assert "RED R3 KEYED-NONPR gates.yml:j: holds id-token: write and runs on " in out
+        assert "; the door form is not a pull-request-only form" in out
+        assert "RED R5 OWNED-KEYED gates.yml:j:" in out and "holds oidc" in out
+        assert "RED (0 R1, 1 R3, 0 R4, 1 R5; moved jobs 1, keyed moved jobs 1, owned jobs 1," in out
+
+    def test_keyed_full_text_in_a_file_not_named_reads_r1_r3_and_r5(self, tmp_path: Path) -> None:
+        files = {NAMED: _wf({"j": _job(DOOR_FORM, permissions=OIDC)}, on=["pull_request", "push"])}
+        rc, out = _door_lint(tmp_path, files)
+        assert rc == 1, out
+        assert "RED (1 R1, 1 R3, 0 R4, 1 R5;" in out
+        assert "a keyed moved job keeps " + lint.DOOR_CUT_TEXT in out
+
+    def test_keyed_full_text_inherits_oidc_from_the_workflow_and_reads_r3(self, tmp_path: Path) -> None:
+        files = {NAMED: _wf({"j": _job(DOOR_FORM)}, on=["pull_request", "push"], permissions=OIDC)}
+        rc, out = _door_lint(tmp_path, files, NAMED)
+        assert rc == 1, out
+        assert "RED (0 R1, 1 R3, 0 R4, 1 R5;" in out
+
+    @pytest.mark.parametrize("on", [pytest.param(["pull_request", "push"], id="push"), pytest.param("pull_request", id="pr")])
+    def test_keyed_cut_is_pull_request_only_for_r3_and_reads_r5(self, tmp_path: Path, on: object) -> None:
+        files = {NAMED: _wf({"j": _job(DOOR_CUT, permissions=OIDC)}, on=on)}
+        rc, out = _door_lint(tmp_path, files)
+        assert rc == 1, out
+        assert "R3 KEYED-NONPR" not in out
+        assert "RED (0 R1, 0 R3, 0 R4, 1 R5;" in out and "holds oidc" in out
+
+    def test_keyed_full_text_on_pull_request_alone_reads_r5_not_r3(self, tmp_path: Path) -> None:
+        rc, out = _door_lint(tmp_path, {NAMED: _wf({"j": _job(DOOR_FORM, permissions=OIDC)})}, NAMED)
+        assert rc == 1, out
+        assert "RED (0 R1, 0 R3, 0 R4, 1 R5;" in out
+
+    def test_keyed_full_text_with_input_off_pull_request_reads_red_r3(self, tmp_path: Path) -> None:
+        caller = {"uses": SHARED_GITLEAKS, "with": {"runs_on": DOOR_FORM_EMPTY}, "permissions": OIDC}
+        rc, out = _door_lint(tmp_path, {"sat.yml": _wf({"scan": caller}, on=["pull_request", "push"])}, "sat.yml")
+        assert rc == 1, out
+        assert "RED R3 KEYED-NONPR sat.yml:scan with.runs_on:" in out
+
+    @pytest.mark.parametrize(
+        ("value", "door_files"), [pytest.param(DOOR_CUT_EMPTY, "", id="cut"), pytest.param(DOOR_FORM_EMPTY, "sat.yml", id="full")]
+    )
+    def test_keyed_door_with_input_on_pull_request_alone_reads_red_r5(
+        self, tmp_path: Path, value: str, door_files: str
+    ) -> None:
+        caller = {"uses": SHARED_GITLEAKS, "with": {"runs_on": value}, "permissions": OIDC}
+        rc, out = _door_lint(tmp_path, {"sat.yml": _wf({"scan": caller})}, door_files)
+        assert rc == 1, out
+        assert "RED (0 R1, 0 R3, 0 R4, 1 R5;" in out
+        assert "RED R5 OWNED-KEYED sat.yml:scan:" in out and "holds oidc" in out
+
+    @pytest.mark.parametrize(
+        ("value", "door_files"),
+        [
+            pytest.param(DOOR_CUT_EMPTY, "", id="cut-empty-fallback"),
+            pytest.param(DOOR_CUT, "", id="cut-hosted-fallback"),
+            pytest.param(DOOR_FORM_EMPTY, "sat.yml", id="full-text-in-a-named-file"),
+            pytest.param(LIT_FORM.replace("'ubuntu-latest'", "''"), "", id="todays-literal-form"),
+        ],
+    )
+    def test_a_route_text_under_a_key_that_is_not_a_runner_key_is_owned(
+        self, tmp_path: Path, value: str, door_files: str
+    ) -> None:
+        """R5 reads a door name in any with: value of a pinned shared caller as a runner hint,
+        as it reads today's variable name."""
+        keyed = {"uses": SHARED_GITLEAKS, "with": {"image": value}, "permissions": OIDC}
+        rc, out = _door_lint(tmp_path / "keyed", {"sat.yml": _wf({"scan": keyed})}, door_files)
+        assert rc == 1, out
+        assert "RED (0 R1, 0 R3, 0 R4, 1 R5;" in out
+        assert "RED R5 OWNED-KEYED sat.yml:scan:" in out and "holds oidc" in out
+        keyless = {"uses": SHARED_GITLEAKS, "with": {"image": value}, "permissions": {"contents": "read"}}
+        rc, out = _door_lint(tmp_path / "keyless", {"sat.yml": _wf({"scan": keyless})}, door_files)
+        assert rc == 0, out
+        assert "owned jobs 1," in out
+
+    @pytest.mark.parametrize("value", ["ci-vm", "${{ vars.SOME_DOOR }}", "${{ github.sha }}"])
+    def test_r5_reads_no_new_hint_in_a_value_that_names_no_route_name(self, tmp_path: Path, value: str) -> None:
+        keyed = {"uses": SHARED_GITLEAKS, "with": {"image": value}, "permissions": OIDC}
+        rc, out = _door_lint(tmp_path, {"sat.yml": _wf({"scan": keyed})})
+        assert rc == 0, out
+        assert "owned jobs 0," in out
+
+    def test_a_pinned_satellite_caller_with_a_strategy_reads_like_todays_form(self, tmp_path: Path) -> None:
+        """Adversary note N2: on this input, which stays RED, the door form reads exactly as today's
+        literal form does, so no R4 line is printed for either."""
+
+        def run(form: str, sub: str) -> tuple[int, str]:
+            caller = {
+                "uses": PINNED_SAT,
+                "strategy": {"matrix": {"r": ["${{ vars.A8_LAB_RUNNER }}"]}},
+                "with": {"test_runs_on": form},
+                "secrets": {"T": "${{ secrets.SOME_VALUE }}"},
+            }
+            rc, out = _door_lint(tmp_path / sub, {"c.yml": _wf({"ci": caller}, permissions={"contents": "read"})})
+            return rc, out.replace(str(tmp_path / sub), "")
+
+        today, door = run(ROUTE_FORM, "today"), run(DOOR_CUT, "door")
+        assert today == door, (today, door)
+        assert door[0] == 1 and "RED R1 STRATEGY" in door[1] and "R4 KEYED-JOB" not in door[1]
+
+    @pytest.mark.parametrize(
+        ("label", "jobs"),
+        [
+            ("environment", lambda form: {"j": _job(form, environment="production")}),
+            ("stored-value", lambda form: {"j": _job(form, env={"T": "${{ secrets.SOME_VALUE }}"})}),
+            ("app-pair", lambda form: {"j": _job(form, env={"A": "${{ vars.APP_ID }}"})}),
+            (
+                "deploy-role",
+                lambda form: {"j": _job(form, env={"R": "arn:aws:iam::111122223333:role/github-actions-deploy"})},
+            ),
+            (
+                "pinned-caller-inherit",
+                lambda form: {
+                    "ci": {"uses": PINNED_SAT, "with": {"test_runs_on": form, "keyless_runs_on": form}, "secrets": "inherit"}
+                },
+            ),
+            (
+                "unpinned-caller-inherit",
+                lambda form: {
+                    "ci": {"uses": PINNED_SAT.split("@")[0] + "@main", "with": {"test_runs_on": form}, "secrets": "inherit"}
+                },
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(("form", "door_files"), [pytest.param(DOOR_CUT, "", id="cut"), pytest.param(DOOR_FORM, "w.yml", id="full")])
+    def test_a_door_job_holding_a_key_reads_exactly_like_todays_form(
+        self, tmp_path: Path, label: str, jobs, form: str, door_files: str
+    ) -> None:
+        def run(route: str, sub: str, named: str) -> tuple[int, str]:
+            body = _wf(jobs(route), on=["pull_request"], permissions={"contents": "read"})
+            rc, out = _door_lint(tmp_path / sub, {"w.yml": body}, named)
+            return rc, out.replace(str(tmp_path / sub), "")
+
+        rc_today, out_today = run(ROUTE_FORM, "today", "")
+        rc_door, out_door = run(form, "door", door_files)
+        assert rc_today == rc_door == 1, (out_today, out_door)
+        assert out_door.replace("references A8_LAB_DOOR ", "references A8_LAB_RUNNER ") == out_today
+        assert "RED R4" in out_door or "RED R5" in out_door
+
+    @pytest.mark.parametrize(
+        ("runs_on", "on", "door_files", "want_rc", "want"),
+        [
+            pytest.param(DOOR_FORM, "pull_request", "deploy.yml", 0, "ADMITTED R5 deploy.yml:deploy: holds oidc", id="full-pr-only"),
+            pytest.param(DOOR_FORM, ["pull_request", "push"], "deploy.yml", 1, "RED R3 KEYED-NONPR deploy.yml:deploy:", id="full-with-push"),
+            pytest.param(DOOR_CUT, ["pull_request", "push"], "", 0, "ADMITTED R5 deploy.yml:deploy: holds oidc", id="cut-with-push"),
+        ],
+    )
+    def test_an_admitted_row_with_a_door_job(
+        self, tmp_path: Path, runs_on: str, on: object, door_files: str, want_rc: int, want: str
+    ) -> None:
+        files = {"deploy.yml": _wf({"deploy": _job(runs_on, permissions=OIDC)}, on=on)}
+        rc, out = _door_lint(tmp_path, files, door_files, rows=[_row(runner=runs_on)])
+        assert rc == want_rc, out
+        assert want in out
+        assert "OWNED-KEYED" not in out and "ADMIT-STALE" not in out
+
+    @pytest.mark.parametrize(
+        ("runs_on", "door_files"),
+        [
+            pytest.param(LIT_FORM, "", id="literal-form"),
+            pytest.param(LIT_FORM_1A, "", id="second-name"),
+            pytest.param(ALLOW_772, "", id="allow-list-form"),
+            pytest.param(DOOR_CUT, "", id="cut"),
+            pytest.param(DOOR_FORM, NAMED, id="full-text-in-a-named-file"),
+        ],
+    )
+    def test_an_admitted_form_with_a_trailing_newline_is_red(self, tmp_path: Path, runs_on: str, door_files: str) -> None:
+        rc, out = _door_lint(tmp_path / "exact", _gates(runs_on), door_files)
+        assert rc == 0, out
+        files = _gates(runs_on + "\n")
+        assert yaml.safe_load(files[NAMED])["jobs"]["j"]["runs-on"].endswith("}}\n")
+        rc, out = _door_lint(tmp_path / "newline", files, door_files)
+        assert rc == 1, out
+        assert "RED R1 FORM gates.yml:j:" in out
+
+    @pytest.mark.parametrize(
+        "runs_on",
+        [
+            pytest.param([DOOR_CUT], id="one-element-list"),
+            pytest.param(["self-hosted", DOOR_CUT], id="list"),
+            pytest.param({"labels": [DOOR_CUT]}, id="labels-list"),
+            pytest.param({"labels": DOOR_CUT}, id="labels-text"),
+            pytest.param({"group": DOOR_CUT}, id="group"),
+            pytest.param([DOOR_FORM], id="full-text-in-a-list"),
+        ],
+    )
+    def test_a_door_text_in_a_list_or_mapping_runs_on_is_red(self, tmp_path: Path, runs_on: object) -> None:
+        rc, out = _door_lint(tmp_path, _gates(runs_on), NAMED)
+        assert rc == 1, out
+        assert "RED R1 FORM gates.yml:j: not a string" in out
+
+    @pytest.mark.parametrize(
+        ("text", "door_files"), [pytest.param(DOOR_CUT, "", id="cut"), pytest.param(DOOR_FORM, NAMED, id="full")]
+    )
+    def test_a_folded_scalar_is_read_as_the_value_it_folds_to(self, tmp_path: Path, text: str, door_files: str) -> None:
+        """The lint reads the YAML value, not the source lines. A `>-` scalar that folds to the
+        exact text is that text, so it is admitted, as it is for today's forms; a `>` scalar
+        keeps a final newline, so it is not."""
+        folded = text.replace(" && github.run_attempt", "\n      && github.run_attempt").replace(
+            " && github.event.pull_request", "\n      && github.event.pull_request"
+        )
+        assert folded.count("\n") >= 2
+
+        def body(indicator: str) -> str:
+            return (
+                "on: pull_request\npermissions:\n  contents: read\njobs:\n  j:\n"
+                f"    runs-on: {indicator}\n      {folded}\n    steps:\n      - run: echo x\n"
+            )
+
+        assert yaml.safe_load(body(">-"))["jobs"]["j"]["runs-on"] == text
+        rc, out = _door_lint(tmp_path / "strip", {NAMED: body(">-")}, door_files)
+        assert rc == 0, out
+        assert yaml.safe_load(body(">"))["jobs"]["j"]["runs-on"] == text + "\n"
+        rc, out = _door_lint(tmp_path / "clip", {NAMED: body(">")}, door_files)
+        assert rc == 1 and "RED R1 FORM gates.yml:j:" in out, out
+
+    def test_the_shared_workflow_passes_no_list(self) -> None:
+        """Through security-lab-runner-lint.yml the full text is admitted nowhere: the script runs with
+        exactly --root . --report, and the option is named nowhere outside the embedded script copy."""
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        step = yaml.safe_load(text)["jobs"]["lab-runner-lint"]["steps"][1]
+        tail = str(step["run"]).split("\nLAB_RUNNER_FORM_LINT_PY\n", 1)[1]
+        assert tail == (
+            '"$RUNNER_TEMP/lab-runner-lint-venv/bin/python" "$RUNNER_TEMP/lab_runner_form_lint.py" --root . --report\n'
+        )
+        assert "env" not in step
+        head, rest = text.split("<<'LAB_RUNNER_FORM_LINT_PY'\n", 1)
+        body, after = rest.split("\n          LAB_RUNNER_FORM_LINT_PY\n", 1)
+        assert "--door-full-form-files" in body  # the copy names it, so this split is not vacuous
+        for name in ("door-full-form-files", "door_full_form_files", "DOOR_FULL_FORM_FILES"):
+            assert name not in head + after, name
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [pytest.param(NAMED, "other.yml", id="named-first"), pytest.param("other.yml", NAMED, id="named-last"),
+         pytest.param(NAMED, NAMED, id="same-twice")],
+    )
+    def test_the_option_given_twice_is_a_harness_error(self, tmp_path: Path, capsys, first: str, second: str) -> None:
+        """Not last-wins: either order exits 2 with one HARNESS line."""
+        root = _write_repo(tmp_path, {**_gates(DOOR_FORM), "other.yml": _wf({"o": _job("ubuntu-latest")})})
+        for argv in (
+            ["--door-full-form-files", first, "--door-full-form-files", second],
+            [f"--door-full-form-files={first}", f"--door-full-form-files={second}"],
+        ):
+            assert lint.main(["--root", str(root), *argv]) == 2
+            assert capsys.readouterr().out == "HARNESS: --door-full-form-files: given more than once\n"
+        assert lint.main(["--root", str(root), "--door-full-form-files", NAMED]) == 0
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(DOOR_CUT_EMPTY, id="cut"),
+            pytest.param(LIT_FORM.replace("'ubuntu-latest'", "''"), id="todays-literal-form"),
+        ],
+    )
+    def test_a_keyed_shared_caller_with_a_route_text_under_image_and_its_row(self, tmp_path: Path, value: str) -> None:
+        """Note 1: with a matching row it is GREEN ADMITTED, as today's literal form is; without it, RED R5."""
+        files = {"sat.yml": _wf({"scan": {"uses": SHARED_GITLEAKS, "with": {"image": value}, "permissions": OIDC}})}
+        row = {**_row(file="sat.yml", job="scan", runner=None, calls=SHARED_GITLEAKS), "with": {"image": value}}
+        rc, out = _door_lint(tmp_path / "row", files, rows=[row])
+        assert rc == 0, out
+        assert "ADMITTED R5 sat.yml:scan: holds oidc" in out
+        rc, out = _door_lint(tmp_path / "no-row", files)
+        assert rc == 1, out
+        assert "RED R5 OWNED-KEYED sat.yml:scan:" in out and "holds oidc" in out
+
+    @pytest.mark.parametrize(
+        ("files", "line"),
+        [
+            pytest.param(
+                {"w.yml": _wf({"j": _job("ubuntu-latest")}, permissions={"contents": "read"}, env={"R": "${{ vars.A8_LAB_RUNNER }}"})},
+                "RED R1 INDIRECT w.yml:env: references A8_LAB_RUNNER outside a job runs-on/with slot\n",
+                id="workflow-level-indirect",
+            ),
+            pytest.param(
+                {"s.yml": _wf(
+                    {"j": _job("${{ matrix.r }}", permissions=OIDC, strategy={"matrix": {"r": ["${{ vars.A8_LAB_RUNNER }}"]}})},
+                    on=["pull_request", "push"],
+                )},
+                "RED R3 KEYED-NONPR s.yml:j strategy: holds id-token: write and runs on push; "
+                "strategy must not reference A8_LAB_RUNNER\n",
+                id="r3-strategy",
+            ),
+            pytest.param(
+                {"k.yml": _wf({"j": _job(ROUTE_FORM, environment="production")}, permissions={"contents": "read"})},
+                "RED R4 KEYED-JOB k.yml:j: references A8_LAB_RUNNER while holding environment\n",
+                id="r4",
+            ),
+        ],
+    )
+    def test_todays_message_texts_in_full(self, tmp_path: Path, files: dict[str, str], line: str) -> None:
+        """Note 7: these three of today's lines, on A8_LAB_RUNNER inputs, are held byte for byte."""
+        rc, out = _door_lint(tmp_path, files)
+        assert rc == 1, out
+        assert line in out, out

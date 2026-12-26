@@ -3,8 +3,8 @@
 
 Checks every workflow under .github/workflows/ (no network, no credentials, no
 GitHub API). R1, R3 and R4 are fail-closed rules on every workflow/job that
-references A8_LAB_RUNNER (in any letter case); R5 reads every job, however it is
-routed:
+references a route name, A8_LAB_RUNNER, A8_LAB_DOOR or A8_LAB_ALIVE (in any
+letter case); R5 reads every job, however it is routed:
 
 R1 (PR-only form and no indirect routing):
   Every runs-on or with: value referencing A8_LAB_RUNNER must be one of these
@@ -30,6 +30,44 @@ R1 (PR-only form and no indirect routing):
   The allow-list form is the weaker one and is kept only for a transition:
   it carries no same-repository or first-attempt term, and the variable's
   value is itself the runner label, within the fixed list.
+  Two door texts are admitted too. The door form's pull-request-only cut,
+  admitted in any workflow:
+      vars.A8_LAB_DOOR == '<lab label>' && vars.A8_LAB_ALIVE == 'yes' && github.run_attempt == 1 && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && '<lab label>' || '<fallback>'
+  and the door form's full text, admitted only in a workflow file named in
+  the script's --door-full-form-files option (below):
+      vars.A8_LAB_DOOR == '<lab label>' && vars.A8_LAB_ALIVE == 'yes' && github.run_attempt == 1 && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && '<lab label>' || '<fallback>'
+  each wrapped and spaced the same way, with <lab label> and <fallback> as
+  above. A8_LAB_DOOR is compared with the lab label and A8_LAB_ALIVE with the
+  literal 'yes', so the route opens only when both are set. The cut reaches
+  the lab only on a pull_request from this repository. The full text reaches
+  it on five events, exactly those, in that order: push, schedule,
+  workflow_dispatch, merge_group, and a pull_request from this repository.
+  Every other event, a re-run, and a fork's pull request take the fallback.
+  A missing term, another order, another attempt number or comparison,
+  another alive value, another event or a sixth or missing one,
+  pull_request_target, the same-repository term outside the pull_request
+  clause, other spacing or brackets (the cut has none around its clause),
+  two different labels, a label outside the set, A8_LAB_RUNNER inside
+  either, or a door or alive term mixed into an A8_LAB_RUNNER form reads
+  RED. A8_LAB_DOOR and A8_LAB_ALIVE are route names like A8_LAB_RUNNER: a
+  value that names either is judged here, so one without the other reads
+  RED, and any other name that contains either reads RED.
+  The lint cannot read which checks a branch requires, so the full text is
+  admitted only in the files that --door-full-form-files names. The shared
+  reusable workflow security-lab-runner-lint.yml passes no list today, so
+  through it the full text is admitted nowhere and only the cut is. A
+  later change, with its own review, will wire the option to a caller
+  input. Once it is wired, a file is to be named only if it feeds no
+  required check and no deploy, and the pull request that names it is to
+  show that read; the caller's file would sit in the same pull request as
+  the files it names, so the list would be a signal for the reviewer to
+  read, not a control. With no list, only the cut is admitted, and the cut
+  never needs the list. The list is a workflow file name, or several
+  separated by spaces or newlines, each a bare name under .github/workflows
+  (letters, digits, _ . - and a .yml or .yaml ending, no slash and no ..),
+  matched whole and by letter case. A malformed or repeated entry, or the
+  option given more than once, is a harness error. A named file that does
+  not exist reads RED R1 NAMED-STALE, so remove the name.
   The short plain form
       github.event_name == 'pull_request' && vars.A8_LAB_RUNNER || '<fallback>'
   is retired and reads RED on either variable name: there the variable's
@@ -68,14 +106,18 @@ R1 (PR-only form and no indirect routing):
   all fail closed (RED R1).
 
 R3 (No identity token on lab off pull_request — CRITIC-F2C F-A):
-  Any job referencing A8_LAB_RUNNER whose effective permissions include
+  Any job referencing a route name whose effective permissions include
   id-token: write (or write-all), in a workflow with any trigger other than
   pull_request (including push, merge_group, schedule, workflow_dispatch,
   workflow_call, pull_request_target, or an unreadable trigger), must use the
-  exact PR-only form; otherwise emits RED R3 KEYED-NONPR.
+  exact PR-only form; otherwise emits RED R3 KEYED-NONPR. The door form's
+  full text reaches the lab off pull_request, so it is not a PR-only form
+  here; its cut is. R3 reads the job's own and its workflow's permissions
+  only: an id-token that a called workflow's job inherits from a local
+  caller is not read by R3 (R5 reads it), for every form.
 
 R4 (No deploy keys, stored secrets, or environments on lab-routed jobs):
-  A job referencing A8_LAB_RUNNER must never reference APP_ID, APP_PRIVATE_KEY,
+  A job referencing a route name must never reference APP_ID, APP_PRIVATE_KEY,
   any stored secret (secrets.* other than GITHUB_TOKEN, or job-level secrets:),
   an environment:, or github-actions-deploy (RED R4 KEYED-JOB). Only a
   40-hex-SHA-pinned satellite-ci-reusable.yml caller passing test_runs_on /
@@ -93,8 +135,9 @@ R5 (No credential on a runner that is not provably GitHub-hosted):
   when its local callee runs any OWNED job under the caller's inputs; when it
   calls a remote workflow other than a 40-hex-pinned reusable from this
   repository; or when it passes such a pinned reusable a runner input (a key
-  naming runs_on / runs-on / runner, or a value naming a runner variable or
-  self-hosted) that is neither such a label nor empty. Everything else is
+  naming runs_on / runs-on / runner, or a value naming a runner variable,
+  A8_LAB_DOOR, A8_LAB_ALIVE or self-hosted) that is neither such a label nor
+  empty. Everything else is
   OWNED: any other expression (the PR-only form included, since it reaches
   the lab on pull_request), any other label, self-hosted, a runner group, a
   job with neither runs-on nor uses. A read key that differs from its
@@ -158,8 +201,9 @@ R5 (No credential on a runner that is not provably GitHub-hosted):
   hosted label name (a server-side invariant: no owned runner carries one).
 
 Usage:
-  lab_runner_form_lint.py [--root DIR] [--report]
-    exit 0 GREEN, 1 RED, 2 harness error (missing workflows dir or invalid YAML)
+  lab_runner_form_lint.py [--root DIR] [--report] [--door-full-form-files NAMES]
+    exit 0 GREEN, 1 RED, 2 harness error (missing workflows dir, invalid YAML,
+    a malformed --door-full-form-files entry, or that option given twice)
 """
 
 from __future__ import annotations
@@ -175,7 +219,10 @@ import yaml
 
 WF_REL = ".github/workflows"
 VAR = "A8_LAB_RUNNER"
-VAR_RE = re.compile(re.escape(VAR), re.IGNORECASE)
+# The door form's two names are route names too: a value naming one is R1's to judge.
+DOOR_NAMES = ("A8_LAB_DOOR", "A8_LAB_ALIVE")
+DOOR_NAME_RE = re.compile("|".join(map(re.escape, DOOR_NAMES)), re.IGNORECASE)
+VAR_RE = re.compile("|".join(map(re.escape, (VAR, *DOOR_NAMES))), re.IGNORECASE)
 PR_EVENT = "pull_request"
 
 HOSTED_LABELS = frozenset(
@@ -220,6 +267,50 @@ LITERAL_FORM_TEXT = (
     + " && github.event.pull_request.head.repo.full_name == github.repository"
     + " && '<lab label>' || '<hosted label>' }}"
 )
+# The door form: the door is compared with a literal lab label, the alive word is
+# the literal 'yes', and the same literal is emitted. Each entry is an exact event
+# group and whether it is pull-request-only (R3 admits a keyed job only on one);
+# one more exact text is one more entry.
+_DOOR_TERMS = " && vars.A8_LAB_ALIVE == 'yes' && github.run_attempt == 1 && "
+DOOR_EVENT_GROUPS = (
+    (
+        "(github.event_name == 'push' || github.event_name == 'schedule'"
+        " || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group'"
+        " || (github.event_name == 'pull_request'"
+        " && github.event.pull_request.head.repo.full_name == github.repository))",
+        False,
+    ),
+    (
+        "github.event_name == 'pull_request'"
+        " && github.event.pull_request.head.repo.full_name == github.repository",
+        True,
+    ),
+)
+DOOR_FORMS = tuple(
+    (
+        re.compile(
+            r"\A"
+            + re.escape(_OPEN)
+            + r" vars\.A8_LAB_DOOR == '([^'\s]*)'"
+            + re.escape(_DOOR_TERMS + events)
+            + r" && '([^'\s]*)' \|\| '([^'\s]*)' \}\}\Z"
+        ),
+        pr_only,
+    )
+    for events, pr_only in DOOR_EVENT_GROUPS
+)
+DOOR_TEXTS = tuple(
+    _OPEN
+    + " vars.A8_LAB_DOOR == '<lab label>'"
+    + _DOOR_TERMS
+    + events
+    + " && '<lab label>' || '<hosted label>' }}"
+    for events, _ in DOOR_EVENT_GROUPS
+)
+# A form that is not pull-request-only is admitted only in a file DOOR_FILES_OPT names.
+DOOR_FORM_TEXT = DOOR_TEXTS[0]
+DOOR_CUT_TEXT = DOOR_TEXTS[1]
+DOOR_FILES_OPT = "--door-full-form-files"
 # The allow-list form (autom8y-data#772): the variable reaches the lab only when it
 # names a label in this fixed set. The set lives here, not in any variable.
 LAB_RUNNER_ALLOW = frozenset({"a8-lab", "a8-pr"})
@@ -339,6 +430,15 @@ def _names_var(value: object) -> bool:
     return value is not None and bool(VAR_RE.search(json.dumps(value, default=str)))
 
 
+def _route_name(value: object) -> str:
+    """The route name a message names: VAR whenever the value names it, else the door name found."""
+    text = json.dumps(value, default=str)
+    if re.search(re.escape(VAR), text, re.IGNORECASE):
+        return VAR
+    found = DOOR_NAME_RE.search(text)
+    return found.group(0).upper() if found else VAR
+
+
 def _extract_gha_expressions(text: str):
     """Extract GHA expression bodies while respecting single-quoted string literals.
 
@@ -438,11 +538,28 @@ def _literal_form_fault(compared: str, emitted: str) -> str | None:
     return None
 
 
-def _valid_pr_form(value: object, *, allow_empty_fallback: bool) -> tuple[bool, str]:
+def _door_form(value: str) -> tuple[re.Match | None, bool | None]:
+    """The match of the door form the value is in, and whether it is pull-request-only."""
+    for form_re, pr_only in DOOR_FORMS:
+        m = form_re.match(value)
+        if m:
+            return m, pr_only
+    return None, None
+
+
+def _valid_pr_form(
+    value: object, *, allow_empty_fallback: bool, full_door: bool = False
+) -> tuple[bool, str]:
     if not isinstance(value, str):
         return False, "not a string"
     fallback = None
-    literal = LITERAL_FORM_RE.match(value)
+    door, pr_only = _door_form(value)
+    if door and not pr_only and not full_door:
+        return False, (
+            f"this file is not named for the door form's full text ({DOOR_FILES_OPT}); "
+            f"the door text admitted here is the cut, {DOOR_CUT_TEXT}"
+        )
+    literal = LITERAL_FORM_RE.match(value) or door
     if literal:
         fault = _literal_form_fault(literal.group(1), literal.group(2))
         if fault:
@@ -465,6 +582,8 @@ def _valid_pr_form(value: object, *, allow_empty_fallback: bool) -> tuple[bool, 
         return False, f"unknown fallback label {fallback!r}"
     if RETIRED_FORM_RE.match(value):
         return False, "retired plain form sends non-PR events to the lab"
+    if DOOR_NAME_RE.search(value):
+        return False, f"must be {DOOR_CUT_TEXT}, or {DOOR_FORM_TEXT} in a file {DOOR_FILES_OPT} names"
     return False, f"must be {LITERAL_FORM_TEXT} (preferred) or {ALLOW_FORM_TEXT}"
 
 
@@ -536,7 +655,7 @@ def _find_indirect_var_refs(wf: str, doc: dict) -> list[str]:
             continue
         if _names_var(top_v):
             red.append(
-                f"R1 INDIRECT {wf}:{top_k}: references {VAR} outside a job runs-on/with slot"
+                f"R1 INDIRECT {wf}:{top_k}: references {_route_name(top_v)} outside a job runs-on/with slot"
             )
     for job_id, job in sorted(jobs_of(doc, wf).items()):
         for k, v in sorted(job.items()):
@@ -544,13 +663,17 @@ def _find_indirect_var_refs(wf: str, doc: dict) -> list[str]:
                 continue
             if _names_var(v):
                 red.append(
-                    f"R1 INDIRECT {wf}:{job_id}.{k}: references {VAR} outside runs-on/with"
+                    f"R1 INDIRECT {wf}:{job_id}.{k}: references {_route_name(v)} outside runs-on/with"
                 )
     return red
 
 
-def lint_workflows(workflows: dict[str, dict]) -> tuple[list[str], list[str], list[str], int, int]:
-    """Return (r1_red, r3_red, r4_red, moved_count, keyed_moved_count)."""
+def lint_workflows(
+    workflows: dict[str, dict], door_files: frozenset[str] = frozenset()
+) -> tuple[list[str], list[str], list[str], int, int]:
+    """Return (r1_red, r3_red, r4_red, moved_count, keyed_moved_count).
+
+    door_files names the files where the door form's full text is admitted."""
     r1_red: list[str] = []
     r3_red: list[str] = []
     r4_red: list[str] = []
@@ -584,28 +707,41 @@ def lint_workflows(workflows: dict[str, dict]) -> tuple[list[str], list[str], li
             bad_keys = _job_disallowed_keys(doc, job, with_keys)
             if bad_keys:
                 r4_red.append(
-                    f"R4 KEYED-JOB {wf}:{job_id}: references {VAR} while holding {', '.join(bad_keys)}"
+                    f"R4 KEYED-JOB {wf}:{job_id}: references {_route_name([v for _, v, _ in refs])} "
+                    f"while holding {', '.join(bad_keys)}"
                 )
 
             for loc, val, allow_empty in refs:
                 where = f"{wf}:{job_id}" + (f" {loc}" if loc != "runs-on" else "")
+                name = _route_name(val)
                 if loc == "strategy":
-                    r1_red.append(f"R1 STRATEGY {where}: strategy must not reference {VAR}")
+                    r1_red.append(f"R1 STRATEGY {where}: strategy must not reference {name}")
                     if is_keyed and non_pr:
                         r3_red.append(
                             f"R3 KEYED-NONPR {where}: holds id-token: write and runs on "
-                            f"{', '.join(non_pr)}; strategy must not reference {VAR}"
+                            f"{', '.join(non_pr)}; strategy must not reference {name}"
                         )
                     continue
-                ok, detail = _valid_pr_form(val, allow_empty_fallback=allow_empty)
+                ok, detail = _valid_pr_form(val, allow_empty_fallback=allow_empty, full_door=wf in door_files)
                 if not ok:
                     r1_red.append(f"R1 FORM {where}: {detail}")
                     if is_keyed and non_pr:
+                        keeps = LITERAL_FORM_TEXT if name == VAR else DOOR_CUT_TEXT
                         r3_red.append(
                             f"R3 KEYED-NONPR {where}: holds id-token: write and runs on "
-                            f"{', '.join(non_pr)}; a keyed moved job keeps {LITERAL_FORM_TEXT}"
+                            f"{', '.join(non_pr)}; a keyed moved job keeps {keeps}"
                         )
+                elif is_keyed and non_pr and _door_form(val)[1] is False:
+                    r3_red.append(
+                        f"R3 KEYED-NONPR {where}: holds id-token: write and runs on "
+                        f"{', '.join(non_pr)}; the door form is not a pull-request-only form"
+                    )
 
+    for name in sorted(door_files - set(workflows)):
+        r1_red.append(
+            f"R1 NAMED-STALE {name}: named for the door form's full text, but there is no such "
+            "workflow; remove the name"
+        )
     return r1_red, r3_red, r4_red, moved, keyed_moved
 
 
@@ -639,7 +775,7 @@ _IDENT = r"([A-Za-z_][A-Za-z0-9_-]*)"
 MATRIX_REF_RE = re.compile(r"\A" + re.escape(_OPEN) + r"\s*matrix\." + _IDENT + r"\s*\}\}\Z")
 INPUT_REF_RE = re.compile(r"\A" + re.escape(_OPEN) + r"\s*inputs\." + _IDENT + r"\s*\}\}\Z")
 RUNNER_KEY_RE = re.compile(r"runs[-_]?on|runner", re.IGNORECASE)
-RUNNER_HINT_RE = re.compile(r"vars\.\w*runner\w*|self-hosted", re.IGNORECASE)
+RUNNER_HINT_RE = re.compile(r"vars\.\w*runner\w*|self-hosted|" + DOOR_NAME_RE.pattern, re.IGNORECASE)
 LOCAL_CALL_PREFIX = "./.github/workflows/"
 # A pinned reusable from this repository routes a runner only through inputs whose
 # names match RUNNER_KEY_RE (held by this repository's own test); an empty value
@@ -919,6 +1055,17 @@ def load_admitted(root: Path) -> dict[tuple[str, str], dict]:
     return out
 
 
+def parse_door_files(text: str) -> frozenset[str]:
+    """The workflow file names in the caller's list. Fails closed on any malformed entry."""
+    names = text.split()
+    for name in names:
+        if not _ROW_FILE_RE.fullmatch(name) or ".." in name:
+            raise HarnessError(f"{DOOR_FILES_OPT}: {name!r} is not a bare workflow file name")
+    if len(set(names)) != len(names):
+        raise HarnessError(f"{DOOR_FILES_OPT}: repeats a name")
+    return frozenset(names)
+
+
 def _job_route(job: dict) -> dict:
     """The route fields a row must carry to match this job."""
     if "runs-on" in job:
@@ -1021,10 +1168,11 @@ def lint_owned(
     return red, warn, owned
 
 
-def run(root: Path, report: bool = False, out=sys.stdout) -> int:
+def run(root: Path, report: bool = False, out=sys.stdout, door_files: str = "") -> int:
     try:
+        named = parse_door_files(door_files)
         workflows = load_workflows(root)
-        r1, r3, r4, moved, keyed = lint_workflows(workflows)
+        r1, r3, r4, moved, keyed = lint_workflows(workflows, named)
         admitted = load_admitted(root)
         r5, warns, owned = lint_owned(workflows, admitted)
         warns = lint_lab_label(workflows) + warns
@@ -1067,8 +1215,18 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default=".", help="repository root (default: .)")
     ap.add_argument("--report", action="store_true", help="print scan summary")
+    ap.add_argument(
+        DOOR_FILES_OPT,
+        action="append",
+        default=[],
+        help="workflow file names, separated by spaces or newlines, where the door form's full text is admitted",
+    )
     args = ap.parse_args(argv)
-    return run(Path(args.root), report=args.report)
+    if len(args.door_full_form_files) > 1:
+        print(_plain(f"HARNESS: {DOOR_FILES_OPT}: given more than once"), file=sys.stdout)
+        return 2
+    door_files = args.door_full_form_files[0] if args.door_full_form_files else ""
+    return run(Path(args.root), report=args.report, door_files=door_files)
 
 
 if __name__ == "__main__":
